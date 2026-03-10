@@ -1,6 +1,8 @@
 #![cfg(feature = "test_render")]
 mod tests {
 
+    use std::fmt::Write;
+
     use egui::accesskit::Role;
     use egui::{Vec2, vec2};
     use egui_kittest::kittest::Queryable;
@@ -10,21 +12,84 @@ mod tests {
 
     use egui_kittest::{Harness, HarnessBuilder, TestRenderer};
 
-    const RESOLUTION: Vec2 = vec2(1280.0, 720.0);
+    trait TestApp {
+        const RESOLUTION: Vec2;
+
+        fn app() -> impl FnMut(&egui::Context);
+
+        fn prepare_next_run_and_render(_harness: &mut Harness<'_>, _n: usize) -> bool;
+    }
+
+    struct DemoTestApp;
+
+    impl TestApp for DemoTestApp {
+        const RESOLUTION: Vec2 = vec2(1280.0, 720.0);
+
+        fn app() -> impl FnMut(&egui::Context) {
+            let mut egui_demo = egui_demo_lib::DemoWindows::default();
+            move |ctx: &egui::Context| {
+                egui_demo.ui(&ctx);
+            }
+        }
+
+        fn prepare_next_run_and_render(harness: &mut Harness<'_>, n: usize) -> bool {
+            if n == 1 {
+                let checkbox = harness.get_by_role_and_label(Role::Button, "✨ Misc Demos");
+                checkbox.click();
+            }
+            if n == 3 {
+                harness.set_size(Self::RESOLUTION * 1.25);
+            }
+            if n == 3 {
+                harness.set_size(Self::RESOLUTION * 1.25);
+            }
+
+            n < 4
+        }
+    }
+
+    struct Issue11TestApp;
+
+    impl TestApp for Issue11TestApp {
+        const RESOLUTION: Vec2 = vec2(200f32, 50f32);
+
+        fn app() -> impl FnMut(&egui::Context) {
+            let mut dummy_data = "".to_string();
+
+            move |ctx: &egui::Context| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut dummy_data);
+                    ui.label("Frame Counter: 6");
+                });
+            }
+        }
+
+        fn prepare_next_run_and_render(_harness: &mut Harness<'_>, n: usize) -> bool {
+            n < 1
+        }
+    }
 
     #[test]
+    fn compare_software_render_with_gpu_issue11() {
+        compare_software_render_with_gpu::<Issue11TestApp>()
+    }
+
+    #[test]
+    fn compare_software_render_with_gpu_demo() {
+        compare_software_render_with_gpu::<DemoTestApp>()
+    }
+
     // Tests many configurations of the cpu software render backend against the GPU implementation.
     // Outputs PNG files with diffs when pixels didn't match and will panic above a certain threshold:
     // (1px for 1.0 px_per_point, 7px for 1.5 px_per_point).
     // Currently have some pixels that don't match perfectly due to slight rounding when px_per_point is not 1.0
-    pub fn compare_software_render_with_gpu() {
+    fn compare_software_render_with_gpu<T: TestApp>() {
         let _ = std::fs::create_dir("tests/tmp/");
 
         // egui's failed_px_count_thresold default is 0
-        for (px_per_point, failed_px_count_thresold) in [(1.0, 8), (1.5, 15)] {
+        for (px_per_point, failed_px_count_thresold) in [(1.0, 8), (1.0833334, 8), (1.5, 15)] {
             // --- Render on GPU
-            let gpu_render_images = harness_run(
-                app(),
+            let gpu_render_images = harness_run::<T>(
                 egui_kittest::LazyRenderer::default(),
                 px_per_point,
                 "tests/tmp/gpu_px_per_point",
@@ -44,7 +109,7 @@ mod tests {
                 ] {
                     for allow_raster_opt in [false, true] {
                         for convert_tris_to_rects in [false, true] {
-                            test_cpu_render(
+                            test_cpu_render::<T>(
                                 px_per_point,
                                 failed_px_count_thresold,
                                 &gpu_render_images,
@@ -60,7 +125,7 @@ mod tests {
         }
     }
 
-    fn test_cpu_render(
+    fn test_cpu_render<T: TestApp>(
         px_per_point: f32,
         failed_px_count_thresold: i32,
         gpu_render_images: &Vec<ImageBuffer<Rgba<u8>, Vec<u8>>>,
@@ -78,16 +143,24 @@ mod tests {
             EguiSoftwareTestRender::new(buffering_mode, egui_software_render);
 
         let name = format!(
-            "px_per_pt {}, {:?}, {:?}, raster_opt {}, tris_to_rects {}",
-            px_per_point, caching_mode, buffering_mode, allow_raster_opt, convert_tris_to_rects,
+            "dpi{}, {:?}, {:?}{}{}",
+            px_per_point,
+            caching_mode,
+            buffering_mode,
+            if allow_raster_opt { ", raster_opt" } else { "" },
+            if convert_tris_to_rects {
+                ", tris_to_rects"
+            } else {
+                ""
+            },
         );
-        let cpu_render_images = harness_run(
-            app(),
+        let cpu_render_images = harness_run::<T>(
             egui_software_render,
             px_per_point,
             &format!("tests/tmp/cpu_{name}"),
         );
 
+        let mut fails = String::new();
         assert_eq!(gpu_render_images.len(), cpu_render_images.len());
         for (i, (gpu_render_image, cpu_render_image)) in gpu_render_images
             .iter()
@@ -103,7 +176,11 @@ mod tests {
                     diff_image
                         .save(format!("tests/tmp/cpu_{name}_frame{i}_diff - FAIL.png"))
                         .unwrap();
-                    panic!("pixels_failed {pixels_failed}: {name}")
+                    fails
+                        .write_fmt(format_args!(
+                            "pixels_failed {pixels_failed}: {name}_frame{i}\n"
+                        ))
+                        .unwrap();
                 } else {
                     diff_image
                         .save(format!("tests/tmp/cpu_{name}_frame{i}_diff.png"))
@@ -113,85 +190,33 @@ mod tests {
                 println!("excellent match, no dify diff: {name}")
             };
         }
-    }
-
-    fn app() -> impl FnMut(&egui::Context) {
-        let mut egui_demo = egui_demo_lib::DemoWindows::default();
-        let mut checked = false;
-        move |ctx: &egui::Context| {
-            if true {
-                egui_demo.ui(&ctx);
-            } else {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.checkbox(&mut checked, "Checkbox");
-                    if ui.button("✨ Misc Demos").clicked() {
-                        checked = true;
-                    }
-                    if checked {
-                        egui::Window::new("Color Test")
-                            .current_pos((100.0, 100.0))
-                            .show(ctx, |ui| {
-                                ui.label("hello");
-                            });
-                        egui::Window::new("!Checked Test")
-                            .current_pos((200.0, 100.0))
-                            .show(ctx, |ui| {
-                                ui.label("hi there");
-                            });
-                    } else {
-                        egui::Window::new("!Checked Test")
-                            .current_pos((150.0, 100.0))
-                            .show(ctx, |ui| {
-                                ui.label("hi there");
-                            });
-                    }
-                });
-            }
+        if !fails.is_empty() {
+            panic!("{fails}");
         }
     }
 
-    fn harness_run(
-        app: impl FnMut(&egui::Context),
+    fn harness_run<T: TestApp>(
         renderer: impl TestRenderer + 'static,
         px_per_point: f32,
         save_path_prefix: &str,
     ) -> Vec<ImageBuffer<Rgba<u8>, Vec<u8>>> {
         let mut ret = Vec::new();
-        let mut counter = 0;
-        let mut run_and_render = |harness: &mut Harness<'_>| {
+        let mut harness = HarnessBuilder::default()
+            .with_size(T::RESOLUTION)
+            .with_pixels_per_point(px_per_point)
+            .renderer(renderer)
+            .build(T::app());
+
+        let mut n = 0;
+        while T::prepare_next_run_and_render(&mut harness, n) {
             harness.run();
             let gpu_render_image = harness.render().unwrap();
             gpu_render_image
-                .save(format!(
-                    "{save_path_prefix}{px_per_point}_frame{counter}.png"
-                ))
+                .save(format!("{save_path_prefix}{px_per_point}_frame{n}.png"))
                 .unwrap();
             ret.push(gpu_render_image);
-            counter += 1;
-        };
-        let mut harness = HarnessBuilder::default()
-            .with_size(RESOLUTION)
-            .with_pixels_per_point(px_per_point)
-            .renderer(renderer)
-            .build(app);
-        run_and_render(&mut harness);
-
-        let checkbox = harness.get_by_role_and_label(Role::Button, "✨ Misc Demos");
-        checkbox.click();
-
-        run_and_render(&mut harness);
-
-        //let checkbox = harness.get_by_role_and_label(Role::Button, "✨ Misc Demos");
-        //checkbox.click();
-        run_and_render(&mut harness);
-
-        harness.set_size(RESOLUTION * 1.25);
-
-        run_and_render(&mut harness);
-
-        harness.set_size(RESOLUTION);
-
-        run_and_render(&mut harness);
+            n += 1;
+        }
 
         ret
     }
