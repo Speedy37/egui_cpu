@@ -3,8 +3,8 @@
 use core::ptr::write_unaligned;
 use core::{arch::x86_64::*, ptr::read_unaligned};
 
+use crate::color::SelectedImpl;
 use crate::color::sse41::Sse41Impl;
-use crate::color::{GenericImpl, SelectedImpl};
 use crate::math::vec4::Vec4;
 
 type U8x4x4 = __m128i;
@@ -330,14 +330,14 @@ impl SelectedImpl for Avx2Impl {
         unsafe { self.egui_blend_u8_slice_one_src_avx2(src, dst) }
     }
 
-    #[inline]
+    #[inline(always)]
     fn egui_blend_u8(self, src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
         self.sse41.egui_blend_u8(src, dst)
     }
 
-    #[inline]
+    #[inline(always)]
     fn unorm_mult4x4(self, a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
-        GenericImpl.unorm_mult4x4(a, b)
+        self.sse41.unorm_mult4x4(a, b)
     }
 
     #[inline(always)]

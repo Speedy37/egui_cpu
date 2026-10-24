@@ -51,12 +51,12 @@ impl SelectedImpl for Sse41Impl {
         unsafe { egui_blend_u8_slice_one_src(src, dst) }
     }
 
-    #[inline]
+    #[inline(always)]
     fn egui_blend_u8(self, src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
         unsafe { egui_blend_u8(src, dst) }
     }
 
-    #[inline]
+    #[inline(always)]
     fn unorm_mult4x4(self, a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
         unsafe { unorm_mult4x4(a, b) }
     }
