@@ -4,10 +4,7 @@ use crate::{
     BufferMutRef, SelectedImpl,
     color::vec4_to_u8x4,
     egui_texture::EguiTexture,
-    raster::{
-        bary::SingleStepper,
-        span::{calc_row_span, step_rcp},
-    },
+    raster::{bary::SingleStepper, span::SpanStepper},
     render::DrawInfo,
 };
 
@@ -47,7 +44,7 @@ fn draw_tri_impl<
         return;
     };
 
-    let step_rcp = step_rcp(&stepper);
+    let mut span_stepper = SpanStepper::new(&stepper);
 
     let mut vert_col_stepper = if vert_col_vary {
         stepper.attr(&draw.colors, sp_inv_area)
@@ -72,7 +69,7 @@ fn draw_tri_impl<
             vert_uv_stepper.row_start();
         }
 
-        if let Some((start, end)) = calc_row_span(&stepper, max_cols, &step_rcp) {
+        if let Some((start, end)) = span_stepper.row_span(max_cols) {
             if vert_col_vary {
                 vert_col_stepper.attr += vert_col_stepper.step_x * start as f32;
             }
@@ -132,6 +129,7 @@ fn draw_tri_impl<
         };
 
         stepper.row_step();
+        span_stepper.row_step();
         if vert_col_vary {
             vert_col_stepper.row_step();
         }

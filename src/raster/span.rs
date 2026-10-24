@@ -1,66 +1,171 @@
 use crate::raster::bary::SingleStepper;
-use strength_reduce::StrengthReducedU64;
 
-/// Returns Some((start, end)) for the current row in the triangle. The end points are defined within the aabb of the
-/// triangle so add ss_min.x to each to get the screen space coordinate. Returns None if there is no span intersecting
-/// this row.
-pub fn calc_row_span(
-    stepper: &SingleStepper,
-    max_cols: i64,
-    step_rcp: &[StrengthReducedU64; 3],
-) -> Option<(i64, i64)> {
-    let mut start = 0;
-    let mut end = u64::MAX;
-    let w = &stepper.sp_weight;
-    let sx = [
-        stepper.step[0].step.x,
-        stepper.step[1].step.x,
-        stepper.step[2].step.x,
-    ];
+/// Tracks, for each row of a triangle, the span of pixels inside it.
+///
+/// Each edge's crossing point with the current row is kept as an exact quotient and remainder, and updated with an
+/// add per row instead of a division per row. Long thin triangles (anti-aliasing feathering, shadows) only cover a
+/// pixel or two per row, so per row divisions used to cost more than the pixels themselves.
+pub struct SpanStepper {
+    edges: [EdgeSpan; 3],
+}
 
-    for i in 0..3 {
-        let w = w[i];
-        let sx = sx[i];
-        let step_rcp = step_rcp[i];
-        if w < 0 {
-            if sx > 0 {
-                // unoptimized: start = start.max(div_ceil(-w, sx));
-                start = start.max(div_ceil_sr(-w as u64, step_rcp));
-            } else {
-                return None;
-            }
-        } else if sx < 0 {
-            // unoptimized: end = end.min(div_floor(w, -sx) + 1);
-            // sx < 0 and stepper.step_x_rcp is already abs so no need to negate
-            // w >= 0 due to if condition above so cast to u64 is fine
-            end = end.min((w as u64 / step_rcp) + 1);
+#[derive(Clone, Copy)]
+enum EdgeKind {
+    /// step.x > 0: the edge bounds the span start. The span starts at ceil(-w / step.x)
+    Start,
+    /// step.x < 0: the edge bounds the span end. The span ends at floor(w / -step.x) + 1
+    End,
+    /// step.x == 0: the whole row is either inside (w >= 0) or outside this edge
+    Flat,
+}
+
+/// `num = q * den + r` with `0 <= r < den`, where `num` is `-w` for [`EdgeKind::Start`] and `w` otherwise.
+#[derive(Clone, Copy)]
+struct EdgeSpan {
+    kind: EdgeKind,
+    q: i64,
+    r: i64,
+    den: i64,
+    /// Per row change of `num`, split the same way
+    dq: i64,
+    dr: i64,
+}
+
+impl EdgeSpan {
+    fn new(kind: EdgeKind, num: i64, den: i64, row_delta: i64) -> Self {
+        Self {
+            kind,
+            q: num.div_euclid(den),
+            r: num.rem_euclid(den),
+            den,
+            dq: row_delta.div_euclid(den),
+            dr: row_delta.rem_euclid(den),
         }
     }
+}
 
-    end = end.clamp(0, max_cols as u64);
-
-    if start >= end {
-        return None;
+impl SpanStepper {
+    /// Must be created before any `stepper.row_step()`.
+    pub fn new(stepper: &SingleStepper) -> Self {
+        let edges = core::array::from_fn(|i| {
+            let step = &stepper.step[i];
+            // Weight at the start of the first row, as set by SingleStepper::row_start()
+            let w = step.row + stepper.bias[i] as i64;
+            match step.step.x {
+                sx if sx > 0 => EdgeSpan::new(EdgeKind::Start, -w, sx, -step.step.y),
+                sx if sx < 0 => EdgeSpan::new(EdgeKind::End, w, -sx, step.step.y),
+                _ => EdgeSpan::new(EdgeKind::Flat, w, 1, step.step.y),
+            }
+        });
+        Self { edges }
     }
-    Some((start as i64, end as i64))
+
+    /// Returns Some((start, end)) for the current row in the triangle. The end points are defined within the aabb of
+    /// the triangle so add ss_min.x to each to get the screen space coordinate. Returns None if there is no span
+    /// intersecting this row.
+    #[inline(always)]
+    pub fn row_span(&self, max_cols: i64) -> Option<(i64, i64)> {
+        let mut start = 0;
+        let mut end = max_cols;
+        for edge in &self.edges {
+            match edge.kind {
+                EdgeKind::Start => start = start.max(edge.q + (edge.r != 0) as i64),
+                EdgeKind::End => end = end.min(edge.q + 1),
+                EdgeKind::Flat => {
+                    if edge.q < 0 {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        if start >= end {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    /// Take one step along y to the next row.
+    #[inline(always)]
+    pub fn row_step(&mut self) {
+        for edge in &mut self.edges {
+            edge.q += edge.dq;
+            edge.r += edge.dr;
+            if edge.r >= edge.den {
+                edge.r -= edge.den;
+                edge.q += 1;
+            }
+        }
+    }
 }
 
-// based on https://github.com/rust-lang/rust/blob/e4b521903b3b1a671e26a70b9475bcff385767e5/library/core/src/num/int_macros.rs#L3238
-#[inline(always)]
-pub fn div_ceil_sr(lhs: u64, rhs: StrengthReducedU64) -> u64 {
-    let (d, r) = StrengthReducedU64::div_rem(lhs, rhs);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::i64vec2::i64vec2;
+    use egui::vec2;
 
-    // When remainder is non-zero we have a.div_ceil(b) == 1 + a.div_floor(b),
-    // so we can re-use the algorithm from div_floor, just adding 1.
-    let correction = 1 + ((lhs ^ rhs.get()) >> (u64::BITS - 1));
-    if r != 0 { d + correction } else { d }
-}
+    /// The span found by testing every pixel of the row, as raster_tri does.
+    /// Only moves `sp_weight`, which the next `row_start()` resets.
+    fn brute_force_span(stepper: &mut SingleStepper, max_cols: i64) -> Option<(i64, i64)> {
+        let mut span: Option<(i64, i64)> = None;
+        for x in 0..max_cols {
+            if stepper.inside_tri_pos_area() {
+                span = Some((span.map_or(x, |s| s.0), x + 1));
+            }
+            stepper.col_step();
+        }
+        span
+    }
 
-pub fn step_rcp(stepper: &SingleStepper) -> [StrengthReducedU64; 3] {
-    // max(1) is fine here since the element will already be skipped if step.x == 0
-    [
-        StrengthReducedU64::new(stepper.step[0].step.x.abs().max(1) as u64),
-        StrengthReducedU64::new(stepper.step[1].step.x.abs().max(1) as u64),
-        StrengthReducedU64::new(stepper.step[2].step.x.abs().max(1) as u64),
-    ]
+    #[test]
+    fn span_stepper_matches_brute_force() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut rand = |max: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as f32 / u32::MAX as f32) * max
+        };
+
+        let bounds = [i64vec2(0, 0), i64vec2(200, 200)];
+        let mut tested = 0;
+        for i in 0..20_000 {
+            // Mix of large, small and long thin triangles, plus axis aligned edges
+            let scale = [200.0, 20.0, 3.0][i % 3];
+            let base = vec2(rand(180.0), rand(180.0));
+            let mut tri = [
+                base,
+                base + vec2(rand(scale), rand(scale)),
+                base + vec2(rand(scale), rand(scale)),
+            ];
+            if i % 5 == 0 {
+                tri[1].y = tri[0].y;
+            }
+            if i % 7 == 0 {
+                tri[2].x = tri[1].x;
+            }
+            for tri in [tri, [tri[0], tri[2], tri[1]]] {
+                let Some((ss_min, ss_max, _, mut stepper)) =
+                    SingleStepper::from_ss_tri_backface_cull::<8>(bounds, &tri)
+                else {
+                    continue;
+                };
+                tested += 1;
+                let max_cols = ss_max.x - ss_min.x;
+                let mut span_stepper = SpanStepper::new(&stepper);
+                for y in ss_min.y..ss_max.y {
+                    stepper.row_start();
+                    assert_eq!(
+                        span_stepper.row_span(max_cols),
+                        brute_force_span(&mut stepper, max_cols),
+                        "tri {tri:?} row {y}"
+                    );
+                    stepper.row_step();
+                    span_stepper.row_step();
+                }
+            }
+        }
+        assert!(tested > 10_000);
+    }
 }
