@@ -236,3 +236,69 @@ pub fn unorm_mult(mut a: u32, b: u32) -> u32 {
 pub fn swizzle_rgba_bgra(a: [u8; 4]) -> [u8; 4] {
     [a[2], a[1], a[0], a[3]]
 }
+
+/// Checks that `simd_impl` gives exactly the same results as [`GenericImpl`] on pseudo random data,
+/// for every slice length up to 40 so that all the SIMD loop tails are covered.
+#[cfg(test)]
+pub(crate) fn assert_matches_generic(simd_impl: impl SelectedImpl) {
+    use alloc::vec::Vec;
+
+    fn pseudo_random_pixels(seed: &mut u32, n: usize) -> Vec<[u8; 4]> {
+        (0..n)
+            .map(|_| {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 17;
+                *seed ^= *seed << 5;
+                let mut px = seed.to_le_bytes();
+                // Mix in the alpha special cases
+                match px[0] % 8 {
+                    0 => px[3] = 0,
+                    1 => px[3] = 255,
+                    _ => (),
+                }
+                px
+            })
+            .collect()
+    }
+
+    let mut seed = 0x1234_5678;
+    for n in 0..40 {
+        for _ in 0..20 {
+            let src = pseudo_random_pixels(&mut seed, n);
+            let dst = pseudo_random_pixels(&mut seed, n);
+            let tints = pseudo_random_pixels(&mut seed, n);
+            let one = pseudo_random_pixels(&mut seed, 2);
+            let [r, g, b, _] = one[0];
+            for one_src in [one[0], [r, g, b, 0], [r, g, b, 255]] {
+                let (mut a, mut b) = (dst.clone(), dst.clone());
+                simd_impl.egui_blend_u8_slice(&src, &mut a);
+                GenericImpl.egui_blend_u8_slice(&src, &mut b);
+                assert_eq!(a, b, "egui_blend_u8_slice n={n}");
+
+                let (mut a, mut b) = (dst.clone(), dst.clone());
+                simd_impl.egui_blend_u8_slice_tinted(&src, one[1], &mut a);
+                GenericImpl.egui_blend_u8_slice_tinted(&src, one[1], &mut b);
+                assert_eq!(a, b, "egui_blend_u8_slice_tinted n={n}");
+
+                let (mut a, mut b) = (dst.clone(), dst.clone());
+                let (mut ta, mut tb) = (tints.iter(), tints.iter());
+                simd_impl.egui_blend_u8_slice_one_src_tinted_fn(
+                    one_src,
+                    || *ta.next().unwrap(),
+                    &mut a,
+                );
+                GenericImpl.egui_blend_u8_slice_one_src_tinted_fn(
+                    one_src,
+                    || *tb.next().unwrap(),
+                    &mut b,
+                );
+                assert_eq!(a, b, "egui_blend_u8_slice_one_src_tinted_fn n={n}");
+
+                let (mut a, mut b) = (dst.clone(), dst.clone());
+                simd_impl.egui_blend_u8_slice_one_src(one_src, &mut a);
+                GenericImpl.egui_blend_u8_slice_one_src(one_src, &mut b);
+                assert_eq!(a, b, "egui_blend_u8_slice_one_src n={n}");
+            }
+        }
+    }
+}

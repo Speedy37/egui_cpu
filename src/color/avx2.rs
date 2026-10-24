@@ -45,6 +45,19 @@ impl Avx2Impl {
         }
 
         let mut i = 0;
+        while i + 7 < n {
+            // Load 8 src and dst pixels
+            let src_ptr = unsafe { src.as_ptr().add(i) }.cast::<__m256i>();
+            let src8: __m256i = unsafe { read_unaligned(src_ptr) };
+            let dst_ptr = unsafe { dst.as_mut_ptr().add(i) }.cast::<__m256i>();
+            let dst8: __m256i = unsafe { read_unaligned(dst_ptr) };
+
+            let (src_lo16, src_hi16) = x8_unpack16(src8);
+            let dst8 = egui_blend_8_u16x4(src8, src_lo16, src_hi16, dst8);
+
+            unsafe { write_unaligned(dst_ptr, dst8) };
+            i += 8;
+        }
         while i + 3 < n {
             // Load 4 src pixels
             let src_ptr = unsafe { src.as_ptr().add(i) }.cast::<__m128i>();
@@ -87,6 +100,33 @@ impl Avx2Impl {
         let src16 = x8_zeroextend16(src8);
 
         let mut i = 0usize;
+        if n >= 8 {
+            let src8 = _mm256_set1_epi32(i32::from_le_bytes(src));
+            let (src_lo16, src_hi16) = x8_unpack16(src8);
+            while i + 7 < n {
+                // Load 8 tint values
+                let mut tints = [0i32; 8];
+                for tint in &mut tints {
+                    *tint = i32::from_le_bytes(tint_fn());
+                }
+                let tint8 = unsafe { read_unaligned(tints.as_ptr().cast::<__m256i>()) };
+                let (tint_lo16, tint_hi16) = x8_unpack16(tint8);
+
+                // Load 8 dst pixels
+                let dst_ptr = unsafe { dst.as_mut_ptr().add(i) }.cast::<__m256i>();
+                let dst8: __m256i = unsafe { read_unaligned(dst_ptr) };
+
+                // src_tinted = (src16 * vert16 + 128) * 257 >> 16  (rounded /255)
+                let tinted_lo16 = x16_div_255_approx(a16_times_b16_plus_128(src_lo16, tint_lo16));
+                let tinted_hi16 = x16_div_255_approx(a16_times_b16_plus_128(src_hi16, tint_hi16));
+                let tinted8 = _mm256_packus_epi16(tinted_lo16, tinted_hi16);
+
+                let dst8 = egui_blend_8_u16x4(tinted8, tinted_lo16, tinted_hi16, dst8);
+
+                unsafe { write_unaligned(dst_ptr, dst8) };
+                i += 8;
+            }
+        }
         while i + 3 < n {
             // Load 4 tint values
             let tint_a = i32::from_le_bytes(tint_fn());
@@ -128,8 +168,29 @@ impl Avx2Impl {
 
         let tint8: U8x4x4 = _mm_set1_epi32(i32::from_le_bytes(tint));
         let tint16: U16x4x4 = x8_zeroextend16(tint8);
+        // Each 128 bit lane of the unpacked halves holds two pixels, so the 4 pixel tint16 fits as is
+        let tint_lo16 = tint16;
+        let tint_hi16 = tint16;
 
         let mut i = 0usize;
+        while i + 7 < n {
+            // Load 8 src and dst pixels
+            let src_ptr = unsafe { src.as_ptr().add(i) }.cast::<__m256i>();
+            let src8: __m256i = unsafe { read_unaligned(src_ptr) };
+            let dst_ptr = unsafe { dst.as_mut_ptr().add(i) }.cast::<__m256i>();
+            let dst8: __m256i = unsafe { read_unaligned(dst_ptr) };
+
+            // src_tinted = (src16 * vert16 + 128) * 257 >> 16  (rounded /255)
+            let (src_lo16, src_hi16) = x8_unpack16(src8);
+            let tinted_lo16 = x16_div_255_approx(a16_times_b16_plus_128(src_lo16, tint_lo16));
+            let tinted_hi16 = x16_div_255_approx(a16_times_b16_plus_128(src_hi16, tint_hi16));
+            let tinted8 = _mm256_packus_epi16(tinted_lo16, tinted_hi16);
+
+            let dst8 = egui_blend_8_u16x4(tinted8, tinted_lo16, tinted_hi16, dst8);
+
+            unsafe { write_unaligned(dst_ptr, dst8) };
+            i += 8;
+        }
         while i + 3 < n {
             // Load 4 src pixels
             let src = unsafe { src.as_ptr().add(i) }.cast::<__m128i>();
@@ -185,6 +246,25 @@ impl Avx2Impl {
                 i += 8;
             }
         } else {
+            let src8x8 = _mm256_set1_epi32(i32::from_le_bytes(src));
+            while i + 7 < n {
+                // Load 8 dst pixels
+                let dst_ptr = unsafe { dst.as_mut_ptr().add(i) }.cast::<__m256i>();
+                let dst8: __m256i = unsafe { read_unaligned(dst_ptr) };
+                let (dst_lo16, dst_hi16) = x8_unpack16(dst8);
+
+                // dst * alpha_compl + 0x0080008000800080
+                let res_lo16 = x16_div_255_approx(a16_times_b16_plus_128(dst_lo16, alpha_compl16));
+                let res_hi16 = x16_div_255_approx(a16_times_b16_plus_128(dst_hi16, alpha_compl16));
+                let dst8 = _mm256_packus_epi16(res_lo16, res_hi16);
+
+                // dst.saturating_add(src)
+                let dst8 = _mm256_adds_epu8(dst8, src8x8);
+
+                unsafe { write_unaligned(dst_ptr, dst8) };
+                i += 8;
+            }
+
             let src8 = _mm_set1_epi32(i32::from_le_bytes(src));
             while i + 3 < n {
                 // Load 4 dst pixels
@@ -277,6 +357,45 @@ fn egui_blend_4_u16x4(src8: __m128i, src16: __m256i, dst16: __m256i) -> __m128i 
     a8_saturatingadd_b8(dst8, src8)
 }
 
+/// Blends 8 pixels.
+/// src8 should have eight 8 bit per channel rgba samples
+/// src_lo16 / src_hi16 should be src8 unpacked with [`x8_unpack16`]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn egui_blend_8_u16x4(
+    src8: __m256i,
+    src_lo16: __m256i,
+    src_hi16: __m256i,
+    dst8: __m256i,
+) -> __m256i {
+    let ones_u16x4x4 = _mm256_set1_epi16(0x00FF);
+    let (dst_lo16, dst_hi16) = x8_unpack16(dst8);
+
+    // simd_alpha_compl = 255 - A for each lane, per pixel
+    let alpha_compl = |src16: __m256i| {
+        let a_broadcast_lo = _mm256_shufflelo_epi16(src16, 0b11111111);
+        let a_broadcast = _mm256_shufflehi_epi16(a_broadcast_lo, 0b11111111);
+        _mm256_xor_si256(ones_u16x4x4, a_broadcast)
+    };
+
+    // dst * alpha_compl + 0x0080008000800080
+    let res_lo16 = x16_div_255_approx(a16_times_b16_plus_128(dst_lo16, alpha_compl(src_lo16)));
+    let res_hi16 = x16_div_255_approx(a16_times_b16_plus_128(dst_hi16, alpha_compl(src_hi16)));
+    // packus works per 128 bit lane, which restores the pixel order of x8_unpack16
+    let dst8 = _mm256_packus_epi16(res_lo16, res_hi16);
+
+    _mm256_adds_epu8(dst8, src8)
+}
+
+/// Zero extends eight 8 bit per channel rgba samples to 16 bit, as (pixels 0,1,4,5), (pixels 2,3,6,7).
+/// The unusual order comes from unpack working per 128 bit lane; `_mm256_packus_epi16(lo, hi)` restores it.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn x8_unpack16(x: __m256i) -> (__m256i, __m256i) {
+    let zero = _mm256_setzero_si256();
+    (_mm256_unpacklo_epi8(x, zero), _mm256_unpackhi_epi8(x, zero))
+}
+
 /// a.saturating_add(b)
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -318,4 +437,18 @@ fn x16_pack8(x: U16x4x4) -> U8x4x4 {
     let hi: U16x4x2 = _mm256_extracti128_si256(x, 1);
     let lo: U16x4x2 = _mm256_castsi256_si128(x);
     _mm_packus_epi16(lo, hi)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avx2_matches_generic() {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+        {
+            crate::color::assert_matches_generic(unsafe { Avx2Impl::new() });
+        }
+    }
 }

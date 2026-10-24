@@ -127,6 +127,20 @@ pub fn egui_blend_u8_slice_one_src(src: [u8; 4], dst: &mut [[u8; 4]]) {
             i += 4;
         }
     } else {
+        let src8_q = vreinterpretq_u8_u32(vdupq_n_u32(src32));
+        let alpha_compl8_q = vdupq_n_u8(alpha_compl as u8);
+        while i + 3 < n {
+            // Load four dst pixels
+            let p = unsafe { dst.as_mut_ptr().add(i) } as *mut u8;
+            let dst8 = unsafe { vld1q_u8(p) };
+
+            // dst * alpha_compl / 255, then dst.saturating_add(src)
+            let out = vqaddq_u8(unorm_mult_u8x16(dst8, alpha_compl8_q), src8_q);
+
+            unsafe { vst1q_u8(p, out) };
+            i += 4;
+        }
+
         let src8 = vreinterpret_u8_u32(vdup_n_u32(src32));
         while i + 1 < n {
             let dst_p = unsafe { dst.as_mut_ptr().add(i) } as *mut u8;
@@ -169,6 +183,15 @@ fn egui_blend_u8_slice(src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
     }
 
     let mut i = 0;
+    while i + 3 < n {
+        // Load four src and dst pixels
+        let src8 = unsafe { vld1q_u8(src.as_ptr().add(i) as *const u8) };
+        let dst_p = unsafe { dst.as_mut_ptr().add(i) } as *mut u8;
+        let dst8 = unsafe { vld1q_u8(dst_p) };
+
+        unsafe { vst1q_u8(dst_p, egui_blend_four(src8, dst8)) };
+        i += 4;
+    }
     while i + 1 < n {
         let src_p = unsafe { src.as_ptr().add(i) } as *mut u8;
         // Load two src pixels
@@ -210,8 +233,20 @@ fn egui_blend_u8_slice_tinted(src: &[[u8; 4]], tint: [u8; 4], dst: &mut [[u8; 4]
     let tint32 = u32::from_le_bytes(tint);
     let tint8 = vreinterpret_u8_u32(vdup_n_u32(tint32));
     let tint16 = vmovl_u8(tint8);
+    let tint8_q = vreinterpretq_u8_u32(vdupq_n_u32(tint32));
 
     let mut i = 0usize;
+    while i + 3 < n {
+        // Load four src and dst pixels
+        let src8 = unsafe { vld1q_u8(src.as_ptr().add(i) as *const u8) };
+        let dst_p = unsafe { dst.as_mut_ptr().add(i) } as *mut u8;
+        let dst8 = unsafe { vld1q_u8(dst_p) };
+
+        let src_tinted8 = unorm_mult_u8x16(src8, tint8_q);
+
+        unsafe { vst1q_u8(dst_p, egui_blend_four(src_tinted8, dst8)) };
+        i += 4;
+    }
     while i + 1 < n {
         let src_p = unsafe { src.as_ptr().add(i) } as *mut u8;
         // Load two src pixels
@@ -263,7 +298,28 @@ fn egui_blend_u8_slice_one_src_tinted_fn(
 
     let e1 = vdupq_n_u16(0x0080);
 
+    let src8_q = vreinterpretq_u8_u32(vdupq_n_u32(src32));
+
     let mut i = 0usize;
+    while i + 3 < n {
+        // Load four tint values
+        let tints = [
+            u32::from_le_bytes(tint_fn()),
+            u32::from_le_bytes(tint_fn()),
+            u32::from_le_bytes(tint_fn()),
+            u32::from_le_bytes(tint_fn()),
+        ];
+        let tint8 = vreinterpretq_u8_u32(unsafe { vld1q_u32(tints.as_ptr()) });
+
+        // Load four dst pixels
+        let dst_p = unsafe { dst.as_mut_ptr().add(i) } as *mut u8;
+        let dst8 = unsafe { vld1q_u8(dst_p) };
+
+        let src_tinted8 = unorm_mult_u8x16(src8_q, tint8);
+
+        unsafe { vst1q_u8(dst_p, egui_blend_four(src_tinted8, dst8)) };
+        i += 4;
+    }
     while i + 1 < n {
         // Load two tint values
 
@@ -317,6 +373,39 @@ fn unorm_mult4x4(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
     vget_lane_u32(vreinterpret_u32_u8(dst), 0).to_le_bytes() // Return first element of dst
 }
 
+/// Blends 4 pixels: src + dst * (255 - src.a) / 255
+#[inline]
+#[target_feature(enable = "neon")]
+fn egui_blend_four(src8: uint8x16_t, dst8: uint8x16_t) -> uint8x16_t {
+    // Broadcast alpha within each pixel's 4 lanes
+    const ALPHA_IDX: [u8; 16] = [3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15];
+    let alpha8 = vqtbl1q_u8(src8, unsafe { vld1q_u8(ALPHA_IDX.as_ptr()) });
+
+    // 255 - A == !A
+    let alpha_compl8 = vmvnq_u8(alpha8);
+
+    // dst.saturating_add(src)
+    vqaddq_u8(unorm_mult_u8x16(dst8, alpha_compl8), src8)
+}
+
+/// a * b / 255 for 16 lanes (rounded)
+#[inline]
+#[target_feature(enable = "neon")]
+fn unorm_mult_u8x16(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+    let e1 = vdupq_n_u16(0x0080);
+
+    // a * b + 0x0080, widening to u16
+    let lo = vaddq_u16(vmull_u8(vget_low_u8(a), vget_low_u8(b)), e1);
+    let hi = vaddq_u16(vmull_high_u8(a, b), e1);
+
+    // ((x >> 8) + x) >> 8
+    let lo = vshrq_n_u16(vaddq_u16(lo, vshrq_n_u16(lo, 8)), 8);
+    let hi = vshrq_n_u16(vaddq_u16(hi, vshrq_n_u16(hi, 8)), 8);
+
+    // Pack to back to u8
+    vcombine_u8(vqmovn_u16(lo), vqmovn_u16(hi))
+}
+
 #[inline]
 /// src8 should have two 8 bit per channel rgba samples stored in the low bits
 /// src16 should have two 16 bit per channel rgba samples
@@ -346,4 +435,16 @@ fn egui_blend_two_u16x4(src8: uint8x8_t, src16: uint16x8_t, dst16: uint16x8_t) -
 
     // dst.saturating_add(src)
     vqadd_u8(dst8, src8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neon_matches_generic() {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            crate::color::assert_matches_generic(unsafe { NeonImpl::new() });
+        }
+    }
 }
