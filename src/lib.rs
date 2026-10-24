@@ -682,10 +682,8 @@ impl EguiSoftwareRenderInner {
         }
 
         for paint_job in paint_jobs {
-            // TODO not sure why +1.5 is needed here. Occasionally things are cropped out without it.
-            let padding = 1.5f32;
             let (clip_rect, mesh_min, mesh_max, px_mesh) =
-                match self.prim_prepare_px_mesh(padding, pixels_per_point, paint_job) {
+                match self.prim_prepare_px_mesh(pixels_per_point, paint_job) {
                     Some(x) => x,
                     None => continue,
                 };
@@ -808,9 +806,8 @@ impl EguiSoftwareRenderInner {
         F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, Mesh) -> P + Sync + Send,
         P: DerefMut<Target = CacheReuse> + Sync + Send,
     {
-        let padding = 0.5f32;
         let (clip_rect, mesh_min, mesh_max, px_mesh) =
-            match self.prim_prepare_px_mesh(padding, pixels_per_point, paint_job) {
+            match self.prim_prepare_px_mesh(pixels_per_point, paint_job) {
                 Some(x) => x,
                 None => return CacheUpdate::None,
             };
@@ -898,7 +895,6 @@ impl EguiSoftwareRenderInner {
 
     fn prim_prepare_px_mesh(
         &self,
-        padding: f32,
         pixels_per_point: f32,
         egui::ClippedPrimitive {
             clip_rect,
@@ -916,9 +912,10 @@ impl EguiSoftwareRenderInner {
         if input_mesh.vertices.is_empty() || input_mesh.indices.is_empty() {
             return None;
         }
+        // Rasterizers round this to whole pixels, which matches the GPU scissor rect of egui_wgpu
         let clip_rect = egui::Rect {
             min: clip_rect.min * pixels_per_point,
-            max: clip_rect.max * pixels_per_point + egui::Vec2::splat(padding),
+            max: clip_rect.max * pixels_per_point,
         };
         let mut mesh_min = egui::Vec2::splat(f32::MAX);
         let mut mesh_max = egui::Vec2::splat(-f32::MAX);

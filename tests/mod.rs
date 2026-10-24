@@ -69,6 +69,61 @@ mod tests {
         }
     }
 
+    /// Shapes painted past clip rects whose edges sit at whole, half and fractional pixel positions.
+    struct ClipTestApp;
+
+    impl TestApp for ClipTestApp {
+        const RESOLUTION: Vec2 = vec2(220.0, 130.0);
+
+        fn app() -> impl FnMut(&egui::Context) {
+            |ctx: &egui::Context| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let clips = [
+                        [10.0, 10.0, 50.0, 40.0],
+                        [60.5, 10.5, 100.5, 40.5],
+                        [110.3, 10.7, 150.2, 40.6],
+                        [160.75, 10.25, 200.6, 40.4],
+                        [10.2, 60.8, 100.9, 110.1],
+                        [110.6, 60.4, 200.3, 110.7],
+                    ];
+                    for clip in clips {
+                        let clip = egui::Rect::from_min_max(
+                            egui::pos2(clip[0], clip[1]),
+                            egui::pos2(clip[2], clip[3]),
+                        );
+                        let painter = ui.painter().with_clip_rect(clip);
+                        painter.rect_filled(
+                            clip.expand(15.0),
+                            0.0,
+                            egui::Color32::from_rgb(200, 60, 60),
+                        );
+                        painter.circle_filled(
+                            clip.center(),
+                            25.0,
+                            egui::Color32::from_rgb(60, 200, 60),
+                        );
+                        painter.text(
+                            clip.left_bottom(),
+                            egui::Align2::LEFT_CENTER,
+                            "Clipped text",
+                            egui::FontId::proportional(14.0),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                });
+            }
+        }
+
+        fn prepare_next_run_and_render(_harness: &mut Harness<'_>, n: usize) -> bool {
+            n < 1
+        }
+    }
+
+    #[test]
+    fn compare_software_render_with_gpu_clip() {
+        compare_software_render_with_gpu::<ClipTestApp>()
+    }
+
     #[test]
     fn compare_software_render_with_gpu_issue11() {
         compare_software_render_with_gpu::<Issue11TestApp>()
