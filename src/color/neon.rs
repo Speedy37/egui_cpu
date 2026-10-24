@@ -147,15 +147,22 @@ pub fn egui_blend_u8_slice_one_src(src: [u8; 4], dst: &mut [[u8; 4]]) {
     } else {
         let src8_q = vreinterpretq_u8_u32(vdupq_n_u32(src32));
         let alpha_compl8_q = vdupq_n_u8(alpha_compl as u8);
+        // Shapes are mostly filled over a uniform background (window fills and their shadows), where the 4 dst
+        // pixels are often the same as the previous 4: reuse their result. Blending over zeroed pixels gives src.
+        let mut last_dst8 = vdupq_n_u8(0);
+        let mut last_res8 = src8_q;
         while i + 3 < n {
             // Load four dst pixels
             let p = unsafe { dst.as_mut_ptr().add(i) } as *mut u8;
             let dst8 = unsafe { vld1q_u8(p) };
 
-            // dst * alpha_compl / 255, then dst.saturating_add(src)
-            let out = vqaddq_u8(unorm_mult_u8x16(dst8, alpha_compl8_q), src8_q);
+            if vminvq_u8(vceqq_u8(dst8, last_dst8)) != 0xFF {
+                // dst * alpha_compl / 255, then dst.saturating_add(src)
+                last_res8 = vqaddq_u8(unorm_mult_u8x16(dst8, alpha_compl8_q), src8_q);
+                last_dst8 = dst8;
+            }
 
-            unsafe { vst1q_u8(p, out) };
+            unsafe { vst1q_u8(p, last_res8) };
             i += 4;
         }
 

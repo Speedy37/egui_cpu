@@ -140,27 +140,35 @@ fn egui_blend_u8_slice_one_src(src: [u8; 4], dst: &mut [[u8; 4]]) {
             i += 4;
         }
     } else {
+        // Shapes are mostly filled over a uniform background (window fills and their shadows), where the 4 dst
+        // pixels are often the same as the previous 4: reuse their result. Blending over zeroed pixels gives src.
+        let mut last_dst8 = _mm_setzero_si128();
+        let mut last_res8 = src8;
         while i + 3 < n {
             // Load four dst pixels
             let p = unsafe { dst.as_mut_ptr().add(i) }.cast::<__m128i>();
             let dst8 = unsafe { _mm_loadu_si128(p) };
-            let (dst_lo16, dst_hi16) = x8_unpack16(dst8);
 
-            // dst * alpha_compl + 0x0080008000800080, then /255
-            let res_lo16 = _mm_mulhi_epu16(
-                _mm_add_epi16(_mm_mullo_epi16(dst_lo16, simd_alpha_compl), e1),
-                e2,
-            );
-            let res_hi16 = _mm_mulhi_epu16(
-                _mm_add_epi16(_mm_mullo_epi16(dst_hi16, simd_alpha_compl), e1),
-                e2,
-            );
-            let dst8 = _mm_packus_epi16(res_lo16, res_hi16);
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(dst8, last_dst8)) != 0xFFFF {
+                let (dst_lo16, dst_hi16) = x8_unpack16(dst8);
 
-            // dst.saturating_add(src)
-            let dst8 = _mm_adds_epu8(dst8, src8);
+                // dst * alpha_compl + 0x0080008000800080, then /255
+                let res_lo16 = _mm_mulhi_epu16(
+                    _mm_add_epi16(_mm_mullo_epi16(dst_lo16, simd_alpha_compl), e1),
+                    e2,
+                );
+                let res_hi16 = _mm_mulhi_epu16(
+                    _mm_add_epi16(_mm_mullo_epi16(dst_hi16, simd_alpha_compl), e1),
+                    e2,
+                );
+                let res8 = _mm_packus_epi16(res_lo16, res_hi16);
 
-            unsafe { _mm_storeu_si128(p, dst8) };
+                // dst.saturating_add(src)
+                last_res8 = _mm_adds_epu8(res8, src8);
+                last_dst8 = dst8;
+            }
+
+            unsafe { _mm_storeu_si128(p, last_res8) };
             i += 4;
         }
         while i + 1 < n {

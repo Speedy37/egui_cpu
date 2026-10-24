@@ -254,21 +254,31 @@ impl Avx2Impl {
             }
         } else {
             let src8x8 = _mm256_set1_epi32(i32::from_le_bytes(src));
+            // Shapes are mostly filled over a uniform background (window fills and their shadows), where the 8 dst
+            // pixels are often the same as the previous 8: reuse their result. Blending over zeroed pixels gives src.
+            let mut last_dst8 = _mm256_setzero_si256();
+            let mut last_res8 = src8x8;
             while i + 7 < n {
                 // Load 8 dst pixels
                 let dst_ptr = unsafe { dst.as_mut_ptr().add(i) }.cast::<__m256i>();
                 let dst8: __m256i = unsafe { read_unaligned(dst_ptr) };
-                let (dst_lo16, dst_hi16) = x8_unpack16(dst8);
 
-                // dst * alpha_compl + 0x0080008000800080
-                let res_lo16 = x16_div_255_approx(a16_times_b16_plus_128(dst_lo16, alpha_compl16));
-                let res_hi16 = x16_div_255_approx(a16_times_b16_plus_128(dst_hi16, alpha_compl16));
-                let dst8 = _mm256_packus_epi16(res_lo16, res_hi16);
+                if _mm256_movemask_epi8(_mm256_cmpeq_epi8(dst8, last_dst8)) != -1 {
+                    let (dst_lo16, dst_hi16) = x8_unpack16(dst8);
 
-                // dst.saturating_add(src)
-                let dst8 = _mm256_adds_epu8(dst8, src8x8);
+                    // dst * alpha_compl + 0x0080008000800080
+                    let res_lo16 =
+                        x16_div_255_approx(a16_times_b16_plus_128(dst_lo16, alpha_compl16));
+                    let res_hi16 =
+                        x16_div_255_approx(a16_times_b16_plus_128(dst_hi16, alpha_compl16));
+                    let res8 = _mm256_packus_epi16(res_lo16, res_hi16);
 
-                unsafe { write_unaligned(dst_ptr, dst8) };
+                    // dst.saturating_add(src)
+                    last_res8 = _mm256_adds_epu8(res8, src8x8);
+                    last_dst8 = dst8;
+                }
+
+                unsafe { write_unaligned(dst_ptr, last_res8) };
                 i += 8;
             }
 

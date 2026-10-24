@@ -329,9 +329,22 @@ pub(crate) fn assert_matches_generic(simd_impl: impl SelectedImpl) {
 
     let mut seed = 0x1234_5678;
     for n in 0..40 {
-        for _ in 0..20 {
+        for k in 0..20 {
             let src = pseudo_random_pixels(&mut seed, n);
-            let dst = pseudo_random_pixels(&mut seed, n);
+            let mut dst = pseudo_random_pixels(&mut seed, n);
+            // Also uniform, zeroed and partly uniform dst, which SIMD versions may shortcut
+            match k % 4 {
+                1 => dst
+                    .iter_mut()
+                    .for_each(|p| *p = src.first().copied().unwrap_or_default()),
+                2 => dst.iter_mut().for_each(|p| *p = [0; 4]),
+                3 => dst
+                    .iter_mut()
+                    .skip(n / 3)
+                    .take(n / 2)
+                    .for_each(|p| *p = [7, 8, 9, 10]),
+                _ => (),
+            }
             let tints = pseudo_random_pixels(&mut seed, n);
             let one = pseudo_random_pixels(&mut seed, 2);
             let [r, g, b, _] = one[0];
