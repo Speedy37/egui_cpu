@@ -7,7 +7,11 @@ use crate::{
         i64vec2::{I64Vec2, i64vec2},
         vec4::Vec4,
     },
-    raster::{rect::draw_rect, tri::draw_tri},
+    raster::{
+        fan::{ConvexFan, draw_convex_fan},
+        rect::draw_rect,
+        tri::draw_tri,
+    },
 };
 use egui::{Pos2, Vec2, ahash::HashMap, epaint::Vertex, vec2};
 
@@ -78,6 +82,26 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
     let mut i = 0;
     // Get texture
     while i < indices.len() {
+        if allow_raster_opt
+            && let Some(fan) = ConvexFan::find::<SUBPIX_BITS>(vertices, indices, i, vert_offset)
+        {
+            // Same color as the triangle path computes for a constant color and uv
+            let v = vertices[indices[i] as usize];
+            let tex_color = u8x4_to_vec4(&texture.sample_bilinear(vec2(v.uv.x, v.uv.y)));
+            let color = vec4_to_u8x4(&(u8x4_to_vec4(&v.color.to_array()) * tex_color));
+            let alpha_blend = color[3] != 255;
+            draw_convex_fan::<SUBPIX_BITS>(
+                simd_impl,
+                buffer,
+                clip_bounds,
+                &fan,
+                color,
+                alpha_blend,
+            );
+            i += 3 * fan.tri_count;
+            continue;
+        }
+
         let mut tri = [
             vertices[indices[i] as usize],
             vertices[indices[i + 1] as usize],

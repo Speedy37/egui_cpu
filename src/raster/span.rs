@@ -1,6 +1,6 @@
-use crate::raster::bary::SingleStepper;
+use crate::raster::bary::{SingleStep, SingleStepper};
 
-/// Tracks, for each row of a triangle, the span of pixels inside it.
+/// Tracks, for each row of a triangle (or convex polygon), the span of pixels inside it.
 ///
 /// Each edge's crossing point with the current row is kept as an exact quotient and remainder, and updated with an
 /// add per row instead of a division per row. Long thin triangles (anti-aliasing feathering, shadows) only cover a
@@ -21,7 +21,7 @@ enum EdgeKind {
 
 /// `num = q * den + r` with `0 <= r < den`, where `num` is `-w` for [`EdgeKind::Start`] and `w` otherwise.
 #[derive(Clone, Copy)]
-struct EdgeSpan {
+pub struct EdgeSpan {
     kind: EdgeKind,
     q: i64,
     r: i64,
@@ -42,21 +42,46 @@ impl EdgeSpan {
             dr: row_delta.rem_euclid(den),
         }
     }
+
+    /// `step` is the edge at the start of the first row, `bias` its top-left rule bias.
+    pub fn from_step(step: &SingleStep, bias: i8) -> Self {
+        // Weight at the start of the first row, as set by SingleStepper::row_start()
+        let w = step.row + bias as i64;
+        match step.step.x {
+            sx if sx > 0 => EdgeSpan::new(EdgeKind::Start, -w, sx, -step.step.y),
+            sx if sx < 0 => EdgeSpan::new(EdgeKind::End, w, -sx, step.step.y),
+            _ => EdgeSpan::new(EdgeKind::Flat, w, 1, step.step.y),
+        }
+    }
+
+    /// Narrows the current row's span to this edge's side. Returns false if the whole row is outside.
+    #[inline(always)]
+    pub fn constrain(&self, start: &mut i64, end: &mut i64) -> bool {
+        match self.kind {
+            EdgeKind::Start => *start = (*start).max(self.q + (self.r != 0) as i64),
+            EdgeKind::End => *end = (*end).min(self.q + 1),
+            EdgeKind::Flat => return self.q >= 0,
+        }
+        true
+    }
+
+    /// Take one step along y to the next row.
+    #[inline(always)]
+    pub fn step(&mut self) {
+        self.q += self.dq;
+        self.r += self.dr;
+        if self.r >= self.den {
+            self.r -= self.den;
+            self.q += 1;
+        }
+    }
 }
 
 impl SpanStepper {
     /// Must be created before any `stepper.row_step()`.
     pub fn new(stepper: &SingleStepper) -> Self {
-        let edges = core::array::from_fn(|i| {
-            let step = &stepper.step[i];
-            // Weight at the start of the first row, as set by SingleStepper::row_start()
-            let w = step.row + stepper.bias[i] as i64;
-            match step.step.x {
-                sx if sx > 0 => EdgeSpan::new(EdgeKind::Start, -w, sx, -step.step.y),
-                sx if sx < 0 => EdgeSpan::new(EdgeKind::End, w, -sx, step.step.y),
-                _ => EdgeSpan::new(EdgeKind::Flat, w, 1, step.step.y),
-            }
-        });
+        let edges =
+            core::array::from_fn(|i| EdgeSpan::from_step(&stepper.step[i], stepper.bias[i]));
         Self { edges }
     }
 
@@ -68,14 +93,8 @@ impl SpanStepper {
         let mut start = 0;
         let mut end = max_cols;
         for edge in &self.edges {
-            match edge.kind {
-                EdgeKind::Start => start = start.max(edge.q + (edge.r != 0) as i64),
-                EdgeKind::End => end = end.min(edge.q + 1),
-                EdgeKind::Flat => {
-                    if edge.q < 0 {
-                        return None;
-                    }
-                }
+            if !edge.constrain(&mut start, &mut end) {
+                return None;
             }
         }
 
@@ -89,12 +108,7 @@ impl SpanStepper {
     #[inline(always)]
     pub fn row_step(&mut self) {
         for edge in &mut self.edges {
-            edge.q += edge.dq;
-            edge.r += edge.dr;
-            if edge.r >= edge.den {
-                edge.r -= edge.den;
-                edge.q += 1;
-            }
+            edge.step();
         }
     }
 }
