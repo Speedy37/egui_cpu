@@ -64,7 +64,7 @@ impl SelectedImpl for NeonImpl {
     /// Same result as the generic version for every input: maxnm returns 0 for NaN, like `NaN as u8`, and
     /// truncation matches `as` for the clamped values.
     #[inline(always)]
-    fn vec4_to_u8x4(self, v: &Vec4) -> [u8; 4] {
+    fn vec4_255_to_u8x4(self, v: &Vec4) -> [u8; 4] {
         // SAFETY: only NEON, always enabled on aarch64. Not a #[target_feature] fn because those can't be
         // #[inline(always)], and this is hot.
         unsafe {
@@ -72,8 +72,8 @@ impl SelectedImpl for NeonImpl {
                 v.w,
                 vsetq_lane_f32::<2>(v.z, vsetq_lane_f32::<1>(v.y, vdupq_n_f32(v.x))),
             );
-            let v = vminnmq_f32(vmaxnmq_f32(v, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
-            let v = vaddq_f32(vmulq_f32(v, vdupq_n_f32(255.0)), vdupq_n_f32(0.5));
+            let v = vminnmq_f32(vmaxnmq_f32(v, vdupq_n_f32(0.0)), vdupq_n_f32(255.0));
+            let v = vaddq_f32(v, vdupq_n_f32(0.5));
             let v = vmovn_u16(vcombine_u16(vmovn_u32(vcvtq_u32_f32(v)), vdup_n_u16(0)));
             vget_lane_u32::<0>(vreinterpret_u32_u8(v)).to_le_bytes()
         }

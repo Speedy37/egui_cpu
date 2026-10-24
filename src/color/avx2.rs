@@ -341,8 +341,8 @@ impl SelectedImpl for Avx2Impl {
     }
 
     #[inline(always)]
-    fn vec4_to_u8x4(self, v: &Vec4) -> [u8; 4] {
-        self.sse41.vec4_to_u8x4(v)
+    fn vec4_255_to_u8x4(self, v: &Vec4) -> [u8; 4] {
+        self.sse41.vec4_255_to_u8x4(v)
     }
 }
 

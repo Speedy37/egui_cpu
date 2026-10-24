@@ -203,7 +203,13 @@ pub(crate) trait SelectedImpl: Copy + Sync + Send + 'static {
     /// of the generic version are the main cost.
     #[inline(always)]
     fn vec4_to_u8x4(self, v: &Vec4) -> [u8; 4] {
-        vec4_to_u8x4(v)
+        self.vec4_255_to_u8x4(&(*v * 255.0))
+    }
+
+    /// Rounded 0..255 floats to bytes. Hot in bilinear sampling (once per pixel).
+    #[inline(always)]
+    fn vec4_255_to_u8x4(self, v: &Vec4) -> [u8; 4] {
+        vec4_255_to_u8x4(v)
     }
 }
 #[derive(Clone, Copy)]
@@ -211,10 +217,10 @@ pub(crate) struct GenericImpl;
 
 impl SelectedImpl for GenericImpl {}
 
-/// Rounded 0..1 floats to 0..255 bytes. Prefer [`SelectedImpl::vec4_to_u8x4`] in hot code.
+/// Rounded 0..255 floats to bytes. Prefer [`SelectedImpl::vec4_255_to_u8x4`] in hot code.
 #[inline(always)]
-pub fn vec4_to_u8x4(v: &Vec4) -> [u8; 4] {
-    let v = v.clamp(Vec4::ZERO, Vec4::ONE) * 255.0 + 0.5;
+pub fn vec4_255_to_u8x4(v: &Vec4) -> [u8; 4] {
+    let v = v.clamp(Vec4::ZERO, Vec4::splat(255.0)) + 0.5;
     [v.x as u8, v.y as u8, v.z as u8, v.w as u8]
 }
 
@@ -226,6 +232,12 @@ pub fn u8x4_to_vec4(v: &[u8; 4]) -> Vec4 {
         v[2] as f32 / 255.0,
         v[3] as f32 / 255.0,
     )
+}
+
+/// Bytes to 0..255 floats, without the divide of [`u8x4_to_vec4`].
+#[inline(always)]
+pub fn u8x4_to_vec4_255(v: &[u8; 4]) -> Vec4 {
+    vec4(v[0] as f32, v[1] as f32, v[2] as f32, v[3] as f32)
 }
 
 /// transforms 4 bytes RGBA into 8 bytes 0R0G0B0A

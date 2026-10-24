@@ -3,7 +3,7 @@ use egui::{Color32, TextureFilter, TextureOptions, Vec2, vec2};
 
 use crate::{
     ColorFieldOrder,
-    color::{SelectedImpl, swizzle_rgba_bgra, u8x4_to_vec4},
+    color::{SelectedImpl, swizzle_rgba_bgra, u8x4_to_vec4_255},
 };
 
 pub struct EguiTexture {
@@ -58,6 +58,7 @@ impl EguiTexture {
         self.data[ss_x as usize + ss_y as usize * self.width]
     }
 
+    #[inline(always)]
     pub fn sample_bilinear(&self, simd_impl: impl SelectedImpl, uv: Vec2) -> [u8; 4] {
         if uv == Vec2::ZERO {
             return self.uv_zero_val;
@@ -104,16 +105,17 @@ impl EguiTexture {
         let c01 = self.data[(x0c as usize) + (y1c as usize) * self.width];
         let c11 = self.data[(x1c as usize) + (y1c as usize) * self.width];
 
-        let v00 = u8x4_to_vec4(&c00);
-        let v10 = u8x4_to_vec4(&c10);
-        let v01 = u8x4_to_vec4(&c01);
-        let v11 = u8x4_to_vec4(&c11);
+        let v00 = u8x4_to_vec4_255(&c00);
+        let v10 = u8x4_to_vec4_255(&c10);
+        let v01 = u8x4_to_vec4_255(&c01);
+        let v11 = u8x4_to_vec4_255(&c11);
 
         let w00 = (1.0 - fx) * (1.0 - fy);
         let w10 = fx * (1.0 - fy);
         let w01 = (1.0 - fx) * fy;
         let w11 = fx * fy;
 
-        simd_impl.vec4_to_u8x4(&(v00 * w00 + v01 * w01 + v10 * w10 + v11 * w11))
+        // The weights sum to 1, so this stays in 0..255
+        simd_impl.vec4_255_to_u8x4(&(v00 * w00 + v01 * w01 + v10 * w10 + v11 * w11))
     }
 }

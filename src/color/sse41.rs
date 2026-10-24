@@ -64,13 +64,13 @@ impl SelectedImpl for Sse41Impl {
     /// Same result as the generic version for every input: maxps returns 0 for NaN, like `NaN as u8`, and
     /// truncation matches `as` for the clamped values.
     #[inline(always)]
-    fn vec4_to_u8x4(self, v: &Vec4) -> [u8; 4] {
+    fn vec4_255_to_u8x4(self, v: &Vec4) -> [u8; 4] {
         // SAFETY: only SSE and SSE2, always enabled on x86_64. Not a #[target_feature] fn because those can't be
         // #[inline(always)], and this is hot.
         unsafe {
             let v = _mm_set_ps(v.w, v.z, v.y, v.x);
-            let v = _mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), _mm_set1_ps(1.0));
-            let v = _mm_add_ps(_mm_mul_ps(v, _mm_set1_ps(255.0)), _mm_set1_ps(0.5));
+            let v = _mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), _mm_set1_ps(255.0));
+            let v = _mm_add_ps(v, _mm_set1_ps(0.5));
             let v = _mm_cvttps_epi32(v);
             let v = _mm_packus_epi16(_mm_packs_epi32(v, v), v);
             _mm_cvtsi128_si32(v).to_le_bytes()
