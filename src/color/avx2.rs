@@ -5,6 +5,7 @@ use core::{arch::x86_64::*, ptr::read_unaligned};
 
 use crate::color::sse41::Sse41Impl;
 use crate::color::{GenericImpl, SelectedImpl};
+use crate::math::vec4::Vec4;
 
 type U8x4x4 = __m128i;
 type U16x4x2 = __m128i;
@@ -153,7 +154,13 @@ impl Avx2Impl {
 
         // Tail: handle the last pixels (if any) in scalar
         while i < n {
-            dst[i] = self.egui_blend_u8(self.unorm_mult4x4(src, tint_fn()), dst[i]);
+            // unorm_mult(255, t) == t, and untextured shapes have a white src
+            let tinted = if src == [255; 4] {
+                tint_fn()
+            } else {
+                self.unorm_mult4x4(src, tint_fn())
+            };
+            dst[i] = self.egui_blend_u8(tinted, dst[i]);
             i += 1;
         }
     }
@@ -331,6 +338,11 @@ impl SelectedImpl for Avx2Impl {
     #[inline]
     fn unorm_mult4x4(self, a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
         GenericImpl.unorm_mult4x4(a, b)
+    }
+
+    #[inline(always)]
+    fn vec4_to_u8x4(self, v: &Vec4) -> [u8; 4] {
+        self.sse41.vec4_to_u8x4(v)
     }
 }
 

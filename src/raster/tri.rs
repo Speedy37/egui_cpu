@@ -2,7 +2,6 @@ use constify::constify;
 
 use crate::{
     BufferMutRef, SelectedImpl,
-    color::vec4_to_u8x4,
     egui_texture::EguiTexture,
     raster::{bary::SingleStepper, span::SpanStepper},
     render::DrawInfo,
@@ -84,7 +83,7 @@ fn draw_tri_impl<
                     simd_impl.egui_blend_u8_slice_one_src_tinted_fn(
                         draw.const_tex_color_u8x4,
                         || {
-                            let v = vec4_to_u8x4(&vert_col_stepper.attr);
+                            let v = simd_impl.vec4_to_u8x4(&vert_col_stepper.attr);
                             vert_col_stepper.col_step();
                             v
                         },
@@ -97,12 +96,12 @@ fn draw_tri_impl<
                 for ss_x in ss_start..ss_end {
                     let src = if vert_uvs_vary || vert_col_vary {
                         let tex_color = if vert_uvs_vary {
-                            texture.sample_bilinear(vert_uv_stepper.attr)
+                            texture.sample_bilinear(simd_impl, vert_uv_stepper.attr)
                         } else {
                             draw.const_tex_color_u8x4
                         };
                         let vert_color = if vert_col_vary {
-                            vec4_to_u8x4(&vert_col_stepper.attr)
+                            simd_impl.vec4_to_u8x4(&vert_col_stepper.attr)
                         } else {
                             draw.const_vert_color_u8x4
                         };

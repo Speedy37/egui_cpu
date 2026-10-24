@@ -132,7 +132,13 @@ pub(crate) trait SelectedImpl: Copy + Sync + Send + 'static {
         dst: &mut [[u8; 4]],
     ) {
         for pixel in dst.iter_mut() {
-            *pixel = self.egui_blend_u8(self.unorm_mult4x4(tint_fn(), src), *pixel);
+            // unorm_mult(255, t) == t, and untextured shapes have a white src
+            let src = if src == [255; 4] {
+                tint_fn()
+            } else {
+                self.unorm_mult4x4(tint_fn(), src)
+            };
+            *pixel = self.egui_blend_u8(src, *pixel);
         }
     }
 
@@ -192,12 +198,20 @@ pub(crate) trait SelectedImpl: Copy + Sync + Send + 'static {
             unorm_mult(a[3] as u32, b[3] as u32) as u8,
         ]
     }
+
+    /// Rounded 0..1 floats to 0..255 bytes. Hot in gradients (once per pixel), where the 4 saturating `as u8` casts
+    /// of the generic version are the main cost.
+    #[inline(always)]
+    fn vec4_to_u8x4(self, v: &Vec4) -> [u8; 4] {
+        vec4_to_u8x4(v)
+    }
 }
 #[derive(Clone, Copy)]
 pub(crate) struct GenericImpl;
 
 impl SelectedImpl for GenericImpl {}
 
+/// Rounded 0..1 floats to 0..255 bytes. Prefer [`SelectedImpl::vec4_to_u8x4`] in hot code.
 #[inline(always)]
 pub fn vec4_to_u8x4(v: &Vec4) -> [u8; 4] {
     let v = v.clamp(Vec4::ZERO, Vec4::ONE) * 255.0 + 0.5;
@@ -261,6 +275,46 @@ pub(crate) fn assert_matches_generic(simd_impl: impl SelectedImpl) {
             .collect()
     }
 
+    // vec4_to_u8x4: special values, exact x.5 ties after * 255 and their neighbours, and random values
+    let mut values = Vec::from([
+        0.0,
+        -0.0,
+        1.0,
+        0.5,
+        -1.0,
+        2.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::MIN_POSITIVE,
+        1.0 - f32::EPSILON,
+    ]);
+    for i in 0..=255 {
+        let tie = (i as f32 + 0.5) / 255.0;
+        values.extend([
+            tie,
+            f32::from_bits(tie.to_bits() - 1),
+            f32::from_bits(tie.to_bits() + 1),
+        ]);
+        values.push(i as f32 / 255.0);
+    }
+    let mut seed = 0x1234_5678u32;
+    for _ in 0..100_000 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        values.push(seed as f32 / u32::MAX as f32 * 1.2 - 0.1);
+    }
+    for chunk in values.chunks(4).chain(values[1..].chunks(4)) {
+        let get = |i: usize| chunk.get(i).copied().unwrap_or(0.25);
+        let v = vec4(get(0), get(1), get(2), get(3));
+        assert_eq!(
+            simd_impl.vec4_to_u8x4(&v),
+            GenericImpl.vec4_to_u8x4(&v),
+            "vec4_to_u8x4 {v:?}"
+        );
+    }
+
     let mut seed = 0x1234_5678;
     for n in 0..40 {
         for _ in 0..20 {
@@ -269,7 +323,7 @@ pub(crate) fn assert_matches_generic(simd_impl: impl SelectedImpl) {
             let tints = pseudo_random_pixels(&mut seed, n);
             let one = pseudo_random_pixels(&mut seed, 2);
             let [r, g, b, _] = one[0];
-            for one_src in [one[0], [r, g, b, 0], [r, g, b, 255]] {
+            for one_src in [one[0], [r, g, b, 0], [r, g, b, 255], [255; 4]] {
                 let (mut a, mut b) = (dst.clone(), dst.clone());
                 simd_impl.egui_blend_u8_slice(&src, &mut a);
                 GenericImpl.egui_blend_u8_slice(&src, &mut b);

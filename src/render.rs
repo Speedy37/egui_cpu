@@ -2,7 +2,7 @@
 
 use crate::{
     BufferMutRef, EguiTexture,
-    color::{AvailableImpl, SelectedImpl, u8x4_to_vec4, vec4_to_u8x4},
+    color::{AvailableImpl, SelectedImpl, u8x4_to_vec4},
     math::{
         i64vec2::{I64Vec2, i64vec2},
         vec4::Vec4,
@@ -87,8 +87,8 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
         {
             // Same color as the triangle path computes for a constant color and uv
             let v = vertices[indices[i] as usize];
-            let tex_color = u8x4_to_vec4(&texture.sample_bilinear(vec2(v.uv.x, v.uv.y)));
-            let color = vec4_to_u8x4(&(u8x4_to_vec4(&v.color.to_array()) * tex_color));
+            let tex_color = u8x4_to_vec4(&texture.sample_bilinear(simd_impl, vec2(v.uv.x, v.uv.y)));
+            let color = simd_impl.vec4_to_u8x4(&(u8x4_to_vec4(&v.color.to_array()) * tex_color));
             let alpha_blend = color[3] != 255;
             draw_convex_fan::<SUBPIX_BITS>(
                 simd_impl,
@@ -162,7 +162,7 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
         let mut alpha_blend = true;
 
         if !vert_uvs_vary {
-            draw.const_tex_color_u8x4 = texture.sample_bilinear(draw.uv[0]);
+            draw.const_tex_color_u8x4 = texture.sample_bilinear(simd_impl, draw.uv[0]);
             draw.const_tex_color = u8x4_to_vec4(&draw.const_tex_color_u8x4);
         }
 
@@ -173,7 +173,7 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
 
         if !vert_uvs_vary && !vert_col_vary {
             let const_tri_color = draw.const_vert_color * draw.const_tex_color;
-            draw.const_tri_color_u8x4 = vec4_to_u8x4(&const_tri_color);
+            draw.const_tri_color_u8x4 = simd_impl.vec4_to_u8x4(&const_tri_color);
             if draw.const_tri_color_u8x4[3] == 255 {
                 alpha_blend = false;
             }

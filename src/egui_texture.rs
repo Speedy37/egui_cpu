@@ -3,7 +3,7 @@ use egui::{Color32, TextureFilter, TextureOptions, Vec2, vec2};
 
 use crate::{
     ColorFieldOrder,
-    color::{swizzle_rgba_bgra, u8x4_to_vec4, vec4_to_u8x4},
+    color::{SelectedImpl, swizzle_rgba_bgra, u8x4_to_vec4},
 };
 
 pub struct EguiTexture {
@@ -58,7 +58,7 @@ impl EguiTexture {
         self.data[ss_x as usize + ss_y as usize * self.width]
     }
 
-    pub fn sample_bilinear(&self, uv: Vec2) -> [u8; 4] {
+    pub fn sample_bilinear(&self, simd_impl: impl SelectedImpl, uv: Vec2) -> [u8; 4] {
         if uv == Vec2::ZERO {
             return self.uv_zero_val;
         }
@@ -114,6 +114,6 @@ impl EguiTexture {
         let w01 = (1.0 - fx) * fy;
         let w11 = fx * fy;
 
-        vec4_to_u8x4(&(v00 * w00 + v01 * w01 + v10 * w10 + v11 * w11))
+        simd_impl.vec4_to_u8x4(&(v00 * w00 + v01 * w01 + v10 * w10 + v11 * w11))
     }
 }

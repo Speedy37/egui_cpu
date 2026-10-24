@@ -2,7 +2,7 @@
 
 use core::arch::aarch64::*;
 
-use crate::color::SelectedImpl;
+use crate::{color::SelectedImpl, math::vec4::Vec4};
 
 #[derive(Clone, Copy)]
 pub(crate) struct NeonImpl(());
@@ -59,6 +59,24 @@ impl SelectedImpl for NeonImpl {
     #[inline]
     fn unorm_mult4x4(self, a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
         unsafe { unorm_mult4x4(a, b) }
+    }
+
+    /// Same result as the generic version for every input: maxnm returns 0 for NaN, like `NaN as u8`, and
+    /// truncation matches `as` for the clamped values.
+    #[inline(always)]
+    fn vec4_to_u8x4(self, v: &Vec4) -> [u8; 4] {
+        // SAFETY: only NEON, always enabled on aarch64. Not a #[target_feature] fn because those can't be
+        // #[inline(always)], and this is hot.
+        unsafe {
+            let v = vsetq_lane_f32::<3>(
+                v.w,
+                vsetq_lane_f32::<2>(v.z, vsetq_lane_f32::<1>(v.y, vdupq_n_f32(v.x))),
+            );
+            let v = vminnmq_f32(vmaxnmq_f32(v, vdupq_n_f32(0.0)), vdupq_n_f32(1.0));
+            let v = vaddq_f32(vmulq_f32(v, vdupq_n_f32(255.0)), vdupq_n_f32(0.5));
+            let v = vmovn_u16(vcombine_u16(vmovn_u32(vcvtq_u32_f32(v)), vdup_n_u16(0)));
+            vget_lane_u32::<0>(vreinterpret_u32_u8(v)).to_le_bytes()
+        }
     }
 }
 
@@ -349,7 +367,13 @@ fn egui_blend_u8_slice_one_src_tinted_fn(
 
     // Tail: handle the last pixel (if any) in scalar
     if i < n {
-        dst[i] = egui_blend_u8(unorm_mult4x4(src, tint_fn()), dst[i]);
+        // unorm_mult(255, t) == t, and untextured shapes have a white src
+        let tinted = if src == [255; 4] {
+            tint_fn()
+        } else {
+            unorm_mult4x4(src, tint_fn())
+        };
+        dst[i] = egui_blend_u8(tinted, dst[i]);
     }
 }
 
