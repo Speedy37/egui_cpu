@@ -132,8 +132,7 @@ mod tests {
         span
     }
 
-    #[test]
-    fn span_stepper_matches_brute_force() {
+    fn check_against_brute_force<const SUBPIX_BITS: i32>() {
         let mut seed = 0x9E37_79B9u32;
         let mut rand = |max: f32| {
             seed ^= seed << 13;
@@ -142,7 +141,8 @@ mod tests {
             (seed as f32 / u32::MAX as f32) * max
         };
 
-        let bounds = [i64vec2(0, 0), i64vec2(200, 200)];
+        // Clipped on every side, so that the first row isn't always the triangle's top
+        let bounds = [i64vec2(10, 10), i64vec2(190, 190)];
         let mut tested = 0;
         for i in 0..20_000 {
             // Mix of large, small and long thin triangles, plus axis aligned edges
@@ -159,9 +159,15 @@ mod tests {
             if i % 7 == 0 {
                 tri[2].x = tri[1].x;
             }
+            if i % 4 == 0 {
+                // Vertices on pixel centers and half pixels, where edges pass exactly through pixel centers
+                for v in &mut tri {
+                    *v = (*v * 2.0).round() / 2.0;
+                }
+            }
             for tri in [tri, [tri[0], tri[2], tri[1]]] {
                 let Some((ss_min, ss_max, _, mut stepper)) =
-                    SingleStepper::from_ss_tri_backface_cull::<8>(bounds, &tri)
+                    SingleStepper::from_ss_tri_backface_cull::<SUBPIX_BITS>(bounds, &tri)
                 else {
                     continue;
                 };
@@ -181,5 +187,15 @@ mod tests {
             }
         }
         assert!(tested > 10_000);
+    }
+
+    #[test]
+    fn span_stepper_matches_brute_force_subpix8() {
+        check_against_brute_force::<8>();
+    }
+
+    #[test]
+    fn span_stepper_matches_brute_force_subpix2() {
+        check_against_brute_force::<2>();
     }
 }
