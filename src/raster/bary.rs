@@ -160,35 +160,24 @@ impl SingleStepper {
     where
         T: Copy + Add<Output = T> + Sub<Output = T> + AddAssign + Mul<f32, Output = T>,
     {
-        // Get attribute value of top left
-        let w0 = self.step[0].row;
-        let w1 = self.step[1].row;
-        let (b0, b1, b2) = subpixel_bary_to_factor(w0, w1, sp_inv_area);
-        let attr_tl = attr[0] * b0 + attr[1] * b1 + attr[2] * b2;
+        // Interpolate relative to attr[2]: the stepped values stay small, which keeps the f32 error low.
+        let rel0 = attr[0] - attr[2];
+        let rel1 = attr[1] - attr[2];
+        let interp = |sp_w0: i64, sp_w1: i64| {
+            rel0 * (sp_w0 as f32 * sp_inv_area) + rel1 * (sp_w1 as f32 * sp_inv_area)
+        };
 
-        // Get attribute value of one x step right from top left
-        let w0sx = w0 + self.step[0].step.x;
-        let w1sx = w1 + self.step[1].step.x;
-        let (b0, b1, b2) = subpixel_bary_to_factor(w0sx, w1sx, sp_inv_area);
-        let attr_1x = attr[0] * b0 + attr[1] * b1 + attr[2] * b2;
-
-        // Get attribute value of one y step down from top left
-        let w0sy = w0 + self.step[0].step.y;
-        let w1sy = w1 + self.step[1].step.y;
-        let (b0, b1, b2) = subpixel_bary_to_factor(w0sy, w1sy, sp_inv_area);
-        let attr_1y = attr[0] * b0 + attr[1] * b1 + attr[2] * b2;
-
-        // Compute deltas
-        let step_x = attr_1x - attr_tl;
-        let step_y = attr_1y - attr_tl;
-
-        let row = attr_tl;
+        // Weights are linear so the steps can be interpolated directly
+        let rel_tl = interp(self.step[0].row, self.step[1].row);
+        let step_x = interp(self.step[0].step.x, self.step[1].step.x);
+        let step_y = interp(self.step[0].step.y, self.step[1].step.y);
 
         AttributeStepper {
+            base: attr[2],
             step_x,
             step_y,
-            row,
-            attr: attr_tl,
+            row: rel_tl,
+            attr: attr[2] + rel_tl,
         }
     }
 }
@@ -218,22 +207,16 @@ pub fn orient2d(a: &I64Vec2, b: &I64Vec2, c: &I64Vec2) -> i64 {
     (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
 }
 
-#[inline(always)]
-/// Convert subpixel space barycentric weights to barycentric factors (0..1)
-pub fn subpixel_bary_to_factor(sp_w0: i64, sp_w1: i64, inv_area: f32) -> (f32, f32, f32) {
-    let b0 = (sp_w0 as f32) * inv_area;
-    let b1 = (sp_w1 as f32) * inv_area;
-    let b2 = 1.0 - b0 - b1;
-    (b0, b1, b2)
-}
-
 #[derive(Default)]
 pub struct AttributeStepper<T>
 where
     T: Copy + Add<Output = T> + Sub<Output = T> + AddAssign + Mul<f32, Output = T>,
 {
+    /// Attribute value that `row` is relative to
+    pub base: T,
     pub step_x: T,
     pub step_y: T,
+    /// Row start, relative to `base` so that stepping rows doesn't accumulate much error
     pub row: T,
     pub attr: T,
 }
@@ -254,6 +237,6 @@ where
 
     #[inline(always)]
     pub fn row_start(&mut self) {
-        self.attr = self.row;
+        self.attr = self.base + self.row;
     }
 }

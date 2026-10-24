@@ -51,8 +51,8 @@ impl TestRenderer for EguiSoftwareTestRender {
     ) -> Result<image::RgbaImage, String> {
         let paint_jobs = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
 
-        let width = (ctx.content_rect().width() * output.pixels_per_point) as u32;
-        let height = (ctx.content_rect().height() * output.pixels_per_point) as u32;
+        let width = (ctx.content_rect().width() * output.pixels_per_point).round() as u32;
+        let height = (ctx.content_rect().height() * output.pixels_per_point).round() as u32;
         let len = crate::as_usize(width * height);
         let age = match self.mode {
             EguiSoftwareTestRenderMode::SimpleBuffering if self.counter >= 1 => 1,

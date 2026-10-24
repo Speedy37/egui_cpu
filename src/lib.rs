@@ -81,7 +81,7 @@ use std::sync::Arc;
 
 use alloc::{borrow::Cow, vec, vec::Vec};
 
-use egui::{Color32, Mesh, Pos2, Vec2, ahash::HashMap, vec2};
+use egui::{Color32, Mesh, Vec2, ahash::HashMap, vec2};
 #[cfg(feature = "rayon")]
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
@@ -755,11 +755,12 @@ impl EguiSoftwareRenderInner {
             height_extent: height - 1,
         };
 
-        let clip_rect = egui::Rect {
-            min: Pos2::ZERO,
-            max: (cropped_max - cropped_min).to_pos2(),
-        };
         let offset = -vec2(cropped_min.x.floor(), cropped_min.y.floor());
+        // Translate the clip rect by the same offset as the mesh to keep sub-pixel alignment.
+        let clip_rect = egui::Rect {
+            min: (cropped_min + offset).to_pos2(),
+            max: (cropped_max + offset).to_pos2(),
+        };
 
         let render_in_low_precision = width > 4096 || height > 4096;
         if render_in_low_precision {
@@ -846,14 +847,15 @@ impl EguiSoftwareRenderInner {
             hasher.finalize()
         };
 
-        let width = (cropped_max.x - cropped_min.x + 0.5) as u32;
-        let height = (cropped_max.y - cropped_min.y + 0.5) as u32;
+        // Snap to whole pixels: start at floor(min) and end where the rasterizer clip rounds max to (+0.5).
         let rect = DirtyRect {
             min_x: cropped_min.x as u32,
             min_y: cropped_min.y as u32,
-            max_x: cropped_min.x as u32 + width,
-            max_y: cropped_min.y as u32 + height,
+            max_x: (cropped_max.x + 0.5) as u32,
+            max_y: (cropped_max.y + 0.5) as u32,
         };
+        let width = rect.max_x.saturating_sub(rect.min_x);
+        let height = rect.max_y.saturating_sub(rect.min_y);
 
         if let Some(cached) = cached_primitives.get(&hash) {
             let prim = CacheReuse {

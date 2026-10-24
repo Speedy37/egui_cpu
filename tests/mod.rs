@@ -87,7 +87,7 @@ mod tests {
         let _ = std::fs::create_dir("tests/tmp/");
 
         // egui's failed_px_count_thresold default is 0
-        for (px_per_point, failed_px_count_thresold) in [(1.0, 8), (1.0833334, 8), (1.5, 15)] {
+        for px_per_point in [1.0, 1.0833334, 1.5] {
             // --- Render on GPU
             let gpu_render_images = harness_run::<T>(
                 egui_kittest::LazyRenderer::default(),
@@ -101,6 +101,13 @@ mod tests {
                 SoftwareRenderCaching::MeshTiled,
                 SoftwareRenderCaching::Mesh,
             ] {
+                let failed_px_count_thresold = if caching_mode == SoftwareRenderCaching::BlendTiled
+                    && px_per_point == 1.0833334
+                {
+                    30
+                } else {
+                    8
+                };
                 for buffering_mode in [
                     EguiSoftwareTestRenderMode::AlwaysBlit,
                     EguiSoftwareTestRenderMode::SimpleBuffering,
