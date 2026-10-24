@@ -38,7 +38,7 @@ fn draw_tri_impl<
     texture: &EguiTexture,
     draw: &DrawInfo,
 ) {
-    let Some((ss_min, ss_max, sp_inv_area, mut stepper)) =
+    let Some((ss_min, ss_max, sp_inv_area, stepper)) =
         SingleStepper::from_ss_tri_backface_cull::<SUBPIX_BITS>(draw.clip_bounds, &draw.ss_tri)
     else {
         return;
@@ -61,7 +61,6 @@ fn draw_tri_impl<
     let max_cols = ss_max.x - ss_min.x;
 
     for ss_y in ss_min.y..ss_max.y {
-        stepper.row_start();
         if vert_col_vary {
             vert_col_stepper.row_start();
         }
@@ -128,7 +127,6 @@ fn draw_tri_impl<
             }
         };
 
-        stepper.row_step();
         span_stepper.row_step();
         if vert_col_vary {
             vert_col_stepper.row_step();
