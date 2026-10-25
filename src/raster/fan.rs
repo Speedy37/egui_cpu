@@ -140,6 +140,20 @@ pub fn draw_convex_fan<const SUBPIX_BITS: i32>(
     color: [u8; 4],
     alpha_blend: bool,
 ) {
+    // Not inlined in its caller: without this, it is compiled without the target features of `simd`, and its
+    // fearless_simd operations become function calls
+    simd.vectorize(|| draw_convex_fan_impl::<SUBPIX_BITS>(simd, buffer, clip_bounds, fan, color, alpha_blend))
+}
+
+#[inline]
+fn draw_convex_fan_impl<const SUBPIX_BITS: i32>(
+    simd: impl Simd,
+    buffer: &mut BufferMutRef,
+    clip_bounds: [I64Vec2; 2],
+    fan: &ConvexFan,
+    color: [u8; 4],
+    alpha_blend: bool,
+) {
     let subpix_bits = SUBPIX_BITS as u32;
     let subpix: i64 = 1 << subpix_bits;
     let subpix_half: i64 = subpix >> 1;
