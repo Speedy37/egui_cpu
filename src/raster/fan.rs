@@ -1,6 +1,5 @@
 use alloc::vec::Vec;
 use egui::{Vec2, epaint::Vertex};
-
 use fearless_simd::Simd;
 
 use crate::{

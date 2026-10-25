@@ -1,9 +1,15 @@
 use constify::constify;
-use fearless_simd::Simd;
 use egui::{Vec2, vec2};
+use fearless_simd::Simd;
 
 use crate::{
-    color::{egui_blend_u8_simd, egui_blend_u8_slice_one_src_simd, egui_blend_u8_slice_tinted_simd, unorm_mult4x4_simd},BufferMutRef, as_usize, egui_texture::EguiTexture, render::DrawInfo};
+    BufferMutRef, as_usize,
+    color::{
+        egui_blend_u8_simd, egui_blend_u8_slice_one_src_simd, egui_blend_u8_slice_tinted_simd, unorm_mult4x4_simd,
+    },
+    egui_texture::EguiTexture,
+    render::DrawInfo,
+};
 
 #[constify]
 pub fn draw_rect(
@@ -101,6 +107,9 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
             // Can just directly blend the texture over the dst buffer, no need to sample with uv
             let min_uv = [ts_min.x as u32, ts_min.y as u32];
             let mut tex_row = min_uv[1];
+            // unorm_mult(t, 255) == t, and images are often drawn with a white tint
+            let tint = draw.const_vert_color_u8x4;
+            let tint = (tint != [255; 4]).then_some(tint);
             for y in min_y..max_y {
                 let tex_row_start = tex_row as u32 * texture.width as u32;
                 let tex_start = tex_row_start + min_uv[0];
@@ -109,7 +118,7 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
                 let dst = &mut buffer.get_mut_span(min_x, max_x, y);
                 let src = &texture.data[as_usize(tex_start)..as_usize(tex_end)];
 
-                egui_blend_u8_slice_tinted_simd(simd, src, Some(draw.const_vert_color_u8x4), dst);
+                egui_blend_u8_slice_tinted_simd(simd, src, tint, dst);
                 tex_row += 1;
             }
         } else {
