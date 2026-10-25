@@ -87,8 +87,10 @@ use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterato
 
 #[cfg(feature = "raster_stats")]
 use crate::stats::RenderStats;
+use fearless_simd::Level;
+
 use crate::{
-    color::{AvailableImpl, SelectedImpl, swizzle_rgba_bgra},
+    color::{egui_blend_u8_slice_simd, swizzle_rgba_bgra},
     dirty_rect::{ComputeTiledDirtyRects, DirtyRect},
     egui_texture::EguiTexture,
     hash::Hash32,
@@ -179,7 +181,7 @@ struct EguiSoftwareRenderInner {
     allow_raster_opt: bool,
 
     caching: SoftwareRenderCaching,
-    simd_impl: AvailableImpl,
+    simd_level: Level,
     #[cfg(feature = "raster_stats")]
     stats: Arc<RenderStats>,
 }
@@ -342,7 +344,7 @@ impl EguiSoftwareRender {
                 convert_tris_to_rects: true,
                 allow_raster_opt: true,
                 caching: SoftwareRenderCaching::BlendTiled,
-                simd_impl: Default::default(),
+                simd_level: simd_level(),
                 #[cfg(feature = "raster_stats")]
                 stats: Default::default(),
             },
@@ -505,8 +507,9 @@ impl EguiSoftwareRender {
                     dst.copy_from_slice(src);
                 }
                 BufferState::AlwaysBlend => {
-                    dispatch_simd_impl!(self.inner.simd_impl, |simd_impl| simd_impl
-                        .egui_blend_u8_slice(src, dst));
+                    fearless_simd::dispatch!(self.inner.simd_level, simd => egui_blend_u8_slice_simd(
+                        simd, src, dst
+                    ));
                 }
                 _ => unreachable!(),
             }
@@ -697,7 +700,7 @@ impl EguiSoftwareRenderInner {
             let render_in_low_precision = mesh_size.x > 4096.0 || mesh_size.y > 4096.0;
             if render_in_low_precision {
                 draw_egui_mesh::<2>(
-                    self.simd_impl,
+                    self.simd_level,
                     &self.textures,
                     direct_draw_buffer,
                     &clip_rect,
@@ -710,7 +713,7 @@ impl EguiSoftwareRenderInner {
                 );
             } else {
                 draw_egui_mesh::<8>(
-                    self.simd_impl,
+                    self.simd_level,
                     &self.textures,
                     direct_draw_buffer,
                     &clip_rect,
@@ -764,7 +767,7 @@ impl EguiSoftwareRenderInner {
         if render_in_low_precision {
             // Seems to not be an issue in direct draw? Seems like a bug.
             draw_egui_mesh::<2>(
-                self.simd_impl,
+                self.simd_level,
                 &self.textures,
                 &mut buffer_ref,
                 &clip_rect,
@@ -777,7 +780,7 @@ impl EguiSoftwareRenderInner {
             );
         } else {
             draw_egui_mesh::<8>(
-                self.simd_impl,
+                self.simd_level,
                 &self.textures,
                 &mut buffer_ref,
                 &clip_rect,
@@ -1034,7 +1037,7 @@ impl EguiSoftwareRenderInner {
             let render_in_low_precision = width > 4096 || height > 4096;
             if render_in_low_precision {
                 draw_egui_mesh::<2>(
-                    self.simd_impl,
+                    self.simd_level,
                     &self.textures,
                     direct_draw_buffer,
                     &clip_rect,
@@ -1047,7 +1050,7 @@ impl EguiSoftwareRenderInner {
                 );
             } else {
                 draw_egui_mesh::<8>(
-                    self.simd_impl,
+                    self.simd_level,
                     &self.textures,
                     direct_draw_buffer,
                     &clip_rect,
@@ -1090,7 +1093,7 @@ impl EguiSoftwareRenderInner {
         _dirty_rect: DirtyRect,
         is_new_zeroed: bool,
     ) {
-        let simd_impl = self.simd_impl;
+        let simd_level = self.simd_level;
         #[cfg(feature = "raster_stats")]
         let start = std::time::Instant::now();
 
@@ -1138,7 +1141,7 @@ impl EguiSoftwareRenderInner {
                             let tile_x = tile_idx % self.tiles_dim[0];
 
                             update_canvas_tile(
-                                simd_impl,
+                                simd_level,
                                 &sorted_prim_cache,
                                 canvas_tile_row,
                                 tile_x,
@@ -1165,7 +1168,7 @@ impl EguiSoftwareRenderInner {
                 let tile_y = tile_idx / self.tiles_dim[0];
                 let full_height = canvas.height;
                 update_canvas_tile(
-                    simd_impl,
+                    simd_level,
                     sorted_prim_cache,
                     canvas,
                     tile_x,
@@ -1336,9 +1339,17 @@ impl EguiSoftwareRenderInner {
     }
 }
 
+/// The best SIMD level of this CPU, or the baseline one without the `std` runtime detection.
+fn simd_level() -> Level {
+    #[cfg(feature = "std")]
+    return Level::new();
+    #[cfg(not(feature = "std"))]
+    Level::baseline()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update_canvas_tile(
-    simd_impl: AvailableImpl,
+    simd_level: Level,
     sorted_prim_cache: &[&TiledCachedPrimitive],
     canvas: &mut BufferMutRef,
     tile_x: u32,
@@ -1405,12 +1416,12 @@ fn update_canvas_tile(
             )
         };
 
-        dispatch_simd_impl!(simd_impl, |simd_impl| {
+        fearless_simd::dispatch!(simd_level, simd => {
             for y in min_y..max_y {
                 let (canvas_slice, prim_slice) = get_ranges(y);
                 let src_row = &prim_buf.data[prim_slice];
                 let dst_row = &mut canvas.data[canvas_slice];
-                simd_impl.egui_blend_u8_slice(src_row, dst_row);
+                egui_blend_u8_slice_simd(simd, src_row, dst_row);
             }
         });
     }

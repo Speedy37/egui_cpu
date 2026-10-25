@@ -2,7 +2,7 @@
 
 use crate::{
     BufferMutRef, EguiTexture,
-    color::{AvailableImpl, SelectedImpl, u8x4_to_vec4},
+    color::{u8x4_to_vec4, vec4_to_u8x4_simd},
     math::{
         i64vec2::{I64Vec2, i64vec2},
         vec4::Vec4,
@@ -14,10 +14,11 @@ use crate::{
     },
 };
 use egui::{Pos2, Vec2, ahash::HashMap, epaint::Vertex, vec2};
+use fearless_simd::{Level, Simd};
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_egui_mesh<const SUBPIX_BITS: i32>(
-    simd_impl: AvailableImpl,
+    level: Level,
     textures: &HashMap<egui::TextureId, EguiTexture>,
     buffer: &mut BufferMutRef,
     clip_rect: &egui::Rect,
@@ -27,8 +28,8 @@ pub fn draw_egui_mesh<const SUBPIX_BITS: i32>(
     convert_tris_to_rects: bool,
     #[cfg(all(feature = "raster_stats", not(feature = "rayon")))] stats: &crate::stats::RenderStats,
 ) {
-    crate::dispatch_simd_impl!(simd_impl, |simd_impl| draw_egui_mesh_impl::<SUBPIX_BITS>(
-        simd_impl,
+    fearless_simd::dispatch!(level, simd => draw_egui_mesh_impl::<SUBPIX_BITS>(
+        simd,
         textures,
         buffer,
         clip_rect,
@@ -43,7 +44,7 @@ pub fn draw_egui_mesh<const SUBPIX_BITS: i32>(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
-    simd_impl: impl SelectedImpl,
+    simd: impl Simd,
     textures: &HashMap<egui::TextureId, EguiTexture>,
     buffer: &mut BufferMutRef,
     clip_rect: &egui::Rect,
@@ -87,11 +88,11 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
         {
             // Same color as the triangle path computes for a constant color and uv
             let v = vertices[indices[i] as usize];
-            let tex_color = u8x4_to_vec4(&texture.sample_bilinear(simd_impl, vec2(v.uv.x, v.uv.y)));
-            let color = simd_impl.vec4_to_u8x4(&(u8x4_to_vec4(&v.color.to_array()) * tex_color));
+            let tex_color = u8x4_to_vec4(&texture.sample_bilinear(simd, vec2(v.uv.x, v.uv.y)));
+            let color = vec4_to_u8x4_simd(simd, &(u8x4_to_vec4(&v.color.to_array()) * tex_color));
             let alpha_blend = color[3] != 255;
             draw_convex_fan::<SUBPIX_BITS>(
-                simd_impl,
+                simd,
                 buffer,
                 clip_bounds,
                 &fan,
@@ -152,7 +153,7 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
         );
 
         if !allow_raster_opt {
-            draw_tri::<SUBPIX_BITS>(simd_impl, buffer, texture, &draw, true, true, true);
+            draw_tri::<SUBPIX_BITS>(simd, buffer, texture, &draw, true, true, true);
             i += 3;
             continue;
         }
@@ -162,7 +163,7 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
         let mut alpha_blend = true;
 
         if !vert_uvs_vary {
-            draw.const_tex_color_u8x4 = texture.sample_bilinear(simd_impl, draw.uv[0]);
+            draw.const_tex_color_u8x4 = texture.sample_bilinear(simd, draw.uv[0]);
             draw.const_tex_color = u8x4_to_vec4(&draw.const_tex_color_u8x4);
         }
 
@@ -173,7 +174,7 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
 
         if !vert_uvs_vary && !vert_col_vary {
             let const_tri_color = draw.const_vert_color * draw.const_tex_color;
-            draw.const_tri_color_u8x4 = simd_impl.vec4_to_u8x4(&const_tri_color);
+            draw.const_tri_color_u8x4 = vec4_to_u8x4_simd(simd, &const_tri_color);
             if draw.const_tri_color_u8x4[3] == 255 {
                 alpha_blend = false;
             }
@@ -240,7 +241,7 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
         let mut stats_start = stats.start_raster();
         if rect {
             draw_rect(
-                simd_impl,
+                simd,
                 buffer,
                 texture,
                 &draw,
@@ -254,7 +255,7 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
             i += 6;
         } else {
             draw_tri::<SUBPIX_BITS>(
-                simd_impl,
+                simd,
                 buffer,
                 texture,
                 &draw,

@@ -1,7 +1,9 @@
 use constify::constify;
+use fearless_simd::Simd;
 
 use crate::{
-    BufferMutRef, SelectedImpl,
+    color::{egui_blend_u8_simd, egui_blend_u8_slice_one_src_simd, egui_blend_u8_slice_one_src_tinted_fn_simd, unorm_mult4x4_simd, vec4_to_u8x4_simd},
+    BufferMutRef,
     egui_texture::EguiTexture,
     raster::{bary::SingleStepper, span::SpanStepper},
     render::DrawInfo,
@@ -9,7 +11,7 @@ use crate::{
 
 #[constify]
 pub fn draw_tri<const SUBPIX_BITS: i32>(
-    simd_impl: impl SelectedImpl,
+    simd: impl Simd,
     buffer: &mut BufferMutRef,
     texture: &EguiTexture,
     draw: &DrawInfo,
@@ -17,9 +19,9 @@ pub fn draw_tri<const SUBPIX_BITS: i32>(
     #[constify] vert_uvs_vary: bool,
     #[constify] alpha_blend: bool,
 ) {
-    simd_impl.dispatch(|simd_impl| {
+    simd.vectorize(|| {
         draw_tri_impl::<SUBPIX_BITS, vert_col_vary, vert_uvs_vary, alpha_blend>(
-            simd_impl, buffer, texture, draw,
+            simd, buffer, texture, draw,
         )
     })
 }
@@ -32,7 +34,7 @@ fn draw_tri_impl<
     const vert_uvs_vary: bool,
     const alpha_blend: bool,
 >(
-    simd_impl: impl SelectedImpl,
+    simd: impl Simd,
     buffer: &mut BufferMutRef,
     texture: &EguiTexture,
     draw: &DrawInfo,
@@ -80,38 +82,38 @@ fn draw_tri_impl<
             if alpha_blend && !vert_uvs_vary {
                 let dst = buffer.get_mut_span(ss_start, ss_end, ss_y as u32);
                 if vert_col_vary {
-                    simd_impl.egui_blend_u8_slice_one_src_tinted_fn(
+                    egui_blend_u8_slice_one_src_tinted_fn_simd(simd, 
                         draw.const_tex_color_u8x4,
                         || {
-                            let v = simd_impl.vec4_to_u8x4(&vert_col_stepper.attr);
+                            let v = vec4_to_u8x4_simd(simd, &vert_col_stepper.attr);
                             vert_col_stepper.col_step();
                             v
                         },
                         dst,
                     )
                 } else {
-                    simd_impl.egui_blend_u8_slice_one_src(draw.const_tri_color_u8x4, dst)
+                    egui_blend_u8_slice_one_src_simd(simd, draw.const_tri_color_u8x4, dst)
                 }
             } else {
                 for ss_x in ss_start..ss_end {
                     let src = if vert_uvs_vary || vert_col_vary {
                         let tex_color = if vert_uvs_vary {
-                            texture.sample_bilinear(simd_impl, vert_uv_stepper.attr)
+                            texture.sample_bilinear(simd, vert_uv_stepper.attr)
                         } else {
                             draw.const_tex_color_u8x4
                         };
                         let vert_color = if vert_col_vary {
-                            simd_impl.vec4_to_u8x4(&vert_col_stepper.attr)
+                            vec4_to_u8x4_simd(simd, &vert_col_stepper.attr)
                         } else {
                             draw.const_vert_color_u8x4
                         };
-                        simd_impl.unorm_mult4x4(vert_color, tex_color)
+                        unorm_mult4x4_simd(simd, vert_color, tex_color)
                     } else {
                         draw.const_tri_color_u8x4
                     };
                     let pixel = buffer.get_mut(ss_x, ss_y as u32);
                     *pixel = if alpha_blend {
-                        simd_impl.egui_blend_u8(src, *pixel)
+                        egui_blend_u8_simd(simd, src, *pixel)
                     } else {
                         src
                     };

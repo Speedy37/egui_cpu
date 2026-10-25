@@ -1,11 +1,13 @@
 use constify::constify;
+use fearless_simd::Simd;
 use egui::{Vec2, vec2};
 
-use crate::{BufferMutRef, SelectedImpl, as_usize, egui_texture::EguiTexture, render::DrawInfo};
+use crate::{
+    color::{egui_blend_u8_simd, egui_blend_u8_slice_one_src_simd, egui_blend_u8_slice_tinted_simd, unorm_mult4x4_simd},BufferMutRef, as_usize, egui_texture::EguiTexture, render::DrawInfo};
 
 #[constify]
 pub fn draw_rect(
-    simd_impl: impl SelectedImpl,
+    simd: impl Simd,
     buffer: &mut BufferMutRef,
     texture: &EguiTexture,
     draw: &DrawInfo,
@@ -13,9 +15,9 @@ pub fn draw_rect(
     #[constify] vert_uvs_vary: bool,
     #[constify] alpha_blend: bool,
 ) {
-    simd_impl.dispatch(|simd_impl| {
+    simd.vectorize(|| {
         draw_rect_impl::<vert_col_vary, vert_uvs_vary, alpha_blend>(
-            simd_impl, buffer, texture, draw,
+            simd, buffer, texture, draw,
         )
     })
 }
@@ -23,7 +25,7 @@ pub fn draw_rect(
 #[inline]
 #[allow(non_upper_case_globals)]
 fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const alpha_blend: bool>(
-    simd_impl: impl SelectedImpl,
+    simd: impl Simd,
     buffer: &mut BufferMutRef,
     texture: &EguiTexture,
     draw: &DrawInfo,
@@ -52,7 +54,7 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
     if !vert_uvs_vary && !vert_col_vary {
         for y in min_y..max_y {
             if alpha_blend {
-                simd_impl.egui_blend_u8_slice_one_src(
+                egui_blend_u8_slice_one_src_simd(simd, 
                     const_tri_color_u8x4,
                     buffer.get_mut_span(min_x, max_x, y),
                 );
@@ -107,7 +109,7 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
                 let dst = &mut buffer.get_mut_span(min_x, max_x, y);
                 let src = &texture.data[as_usize(tex_start)..as_usize(tex_end)];
 
-                simd_impl.egui_blend_u8_slice_tinted(src, draw.const_vert_color_u8x4, dst);
+                egui_blend_u8_slice_tinted_simd(simd, src, Some(draw.const_vert_color_u8x4), dst);
                 tex_row += 1;
             }
         } else {
@@ -121,10 +123,10 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
                 uv.x = min_uv.x;
                 let buf_y = y * buffer.width;
                 for x in min_x..max_x {
-                    let tex_color = texture.sample_bilinear(simd_impl, uv);
+                    let tex_color = texture.sample_bilinear(simd, uv);
                     let pixel = &mut buffer.data[as_usize(x + buf_y)];
-                    let src = simd_impl.unorm_mult4x4(draw.const_vert_color_u8x4, tex_color);
-                    *pixel = simd_impl.egui_blend_u8(src, *pixel);
+                    let src = unorm_mult4x4_simd(simd, draw.const_vert_color_u8x4, tex_color);
+                    *pixel = egui_blend_u8_simd(simd, src, *pixel);
                     uv.x += uv_step.x;
                 }
                 uv.y += uv_step.y;

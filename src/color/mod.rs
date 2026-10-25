@@ -1,132 +1,623 @@
 use crate::math::vec4::{Vec4, vec4};
+use fearless_simd::{
+    Bytes, Simd, SimdBase, SimdFloat, SimdFrom, SimdInto, f32x4, i32x4, u8x16, u8x32, u8x64, u16x8, u16x16, u16x32,
+    u32x4,
+};
 
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
-pub(crate) mod avx2;
-#[cfg(all(target_arch = "aarch64", feature = "std"))]
-pub(crate) mod neon;
-#[cfg(all(target_arch = "x86_64", feature = "std"))]
-pub(crate) mod sse41;
-
-/// An available to run on this processor implementation
-///
-/// This enum doesn't implement `SelectedImpl` by choice, thus forcing compiler monomorphisation
-/// a the call tree up to the closest [`dispatch_simd_impl!`]
-///
-/// This enum values can only be created from [`available_instrs()`], so there is no way to select
-/// a non supported by the current processor implementation
-#[derive(Clone, Copy)]
-pub(crate) enum AvailableImpl {
-    Generic(GenericImpl),
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    Sse41(sse41::Sse41Impl),
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    Avx2(avx2::Avx2Impl),
-    #[cfg(all(target_arch = "aarch64", feature = "std"))]
-    Neon(neon::NeonImpl),
+/// Rounded 0..1 floats to 0..255 bytes. Hot in gradients (once per pixel), where the 4 saturating `as u8` casts of
+/// the scalar version are the main cost.
+#[inline(always)]
+pub fn vec4_to_u8x4_simd<S: Simd>(simd: S, v: &Vec4) -> [u8; 4] {
+    vec4_255_to_u8x4_simd(simd, &(*v * 255.0))
 }
 
-/// Non empty, order from most performant to least one list of supported by the current processor
-/// implementations
-pub(crate) fn available_instrs() -> &'static [AvailableImpl] {
-    const GENERIC: GenericImpl = GenericImpl;
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    if std::arch::is_x86_feature_detected!("sse4.1") {
-        const SSE41: sse41::Sse41Impl = unsafe { sse41::Sse41Impl::new() };
-        if std::arch::is_x86_feature_detected!("avx2") {
-            const AVX2: avx2::Avx2Impl = unsafe { avx2::Avx2Impl::new() };
-            return &[
-                AvailableImpl::Avx2(AVX2),
-                AvailableImpl::Sse41(SSE41),
-                AvailableImpl::Generic(GENERIC),
-            ];
+/// Rounded 0..255 floats to bytes, like `reference::vec4_255_to_u8x4`. NaN gives 0, like `NaN as u8`.
+///
+/// Compiles to one vector load, `maxps`, `minps`, `addps`, `cvttps2dq`, `pshufb` on SSE4.2 and `ldr q`, `fmax`,
+/// `fmin`, `fadd`, `fcvtzs`, `xtn`, `uzp1` on NEON, shorter than the hand-written intrinsics, which build the vector
+/// lane by lane. Check the asm again if this is changed.
+#[inline(always)]
+pub fn vec4_255_to_u8x4_simd<S: Simd>(simd: S, v: &Vec4) -> [u8; 4] {
+    let v: f32x4<S> = <[f32; 4]>::from(v).simd_into(simd);
+    // clamp to [0, 255], then +0.5 so truncation rounds to nearest
+    let v = v.max(0.0).min(255.0) + 0.5;
+    // i32, not u32: there is no f32 -> u32 instruction on x86, so u32 adds a branchy fallback for values >= 2^31.
+    // Same result here since the values are in [0.5, 255.5].
+    let i: i32x4<S> = v.to_int();
+    let u: u32x4<S> = i.bitcast();
+    // the masks in narrow are dropped by LLVM, both narrows become one pshufb on x86, xtn + uzp1 on NEON
+    let w = simd.narrow_u32x4(u, u);
+    let b = simd.narrow_u16x8(w, w);
+    let a: [u8; 16] = b.into();
+    [a[0], a[1], a[2], a[3]]
+}
+
+/// Per channel `a * b / 255`, rounded, like `reference::unorm_mult4x4`.
+///
+/// [`unorm_mult_u8x16`] on the low 4 bytes, LLVM drops the work on the others: 3 instructions shorter than the
+/// hand-written intrinsics on x86 (one pmulhuw for the `/ 255`), one on NEON (umull, urshr, raddhn). That depends on
+/// LLVM seeing through the u64 splat and the zero extension, so check the asm again if this is changed.
+#[inline(always)]
+pub fn unorm_mult4x4_simd<S: Simd>(simd: S, a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    // a u64 splat instead of a u32 one: only the low 8 bytes are widened and its high 4 bytes are zero, so LLVM
+    // drops the splat (a u32 splat leaves a pshufd on x86, a [x, 0, 0, 0] array zeroes registers on NEON)
+    let load = |x: [u8; 4]| -> u8x16<S> { simd.splat_u64x2(u64::from(u32::from_le_bytes(x))).bitcast() };
+    let r: [u8; 16] = unorm_mult_u8x16(simd, load(a), load(b)).into();
+    [r[0], r[1], r[2], r[3]]
+}
+
+/// Draws `src` over `dst`, with `src` in premultiplied alpha, like `reference::egui_blend_u8`:
+/// `src + dst * (255 - src.a) / 255` per channel, rounded and clamped to 255.
+///
+/// See <https://www.lgfae.com/posts/2025-09-01-AlphaBlendWithSIMD.html> for the SIMD approach.
+///
+/// [`unorm_mult_u8x16`] on the low 4 bytes, LLVM drops the work on the others: 2 instructions shorter than the
+/// hand-written intrinsics on SSE4.2 and AVX2, as many on NEON. Check the asm again if this is changed, the loads were
+/// picked by trying each one on the three.
+#[inline(always)]
+pub fn egui_blend_u8_simd<S: Simd>(simd: S, src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
+    // same u64 splat trick as unorm_mult4x4_simd
+    let dst: u8x16<S> = simd.splat_u64x2(u64::from(u32::from_le_bytes(dst))).bitcast();
+    // alpha from the array, not the vector: NEON would move it back out of the vector with umov. From the u32
+    // (`!src >> 24`) saves 2 more on SSE4.2 but costs one on NEON
+    let alpha_compl = simd.splat_u8x16(0xFF ^ src[3]);
+    // [x, 0, 0, 0] for src: a u32 or u64 splat costs a pshufd on SSE4.2 and a vpbroadcast on AVX2, saving one on NEON
+    // only with the u32 splat
+    let src: u32x4<S> = [u32::from_le_bytes(src), 0, 0, 0].simd_into(simd);
+
+    // dst * alpha_compl / 255, then dst.saturating_add(src)
+    let r: [u8; 16] = simd.saturating_add_u8x16(unorm_mult_u8x16(simd, dst, alpha_compl), src.bitcast()).into();
+    [r[0], r[1], r[2], r[3]]
+}
+
+/// x86 instructions the portable fearless_simd API doesn't give: `pmulhuw`, and the byte unpacks and packs that stay
+/// in 128-bit lanes on AVX2 and AVX-512 (fearless_simd's widen and narrow cross them, with vextracti128 and vpermq).
+#[cfg(target_arch = "x86_64")]
+mod x86_kernels {
+    use core::arch::x86_64::*;
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn mulhi_epu16_sse2(sse2: Sse2, a: __m128i, b: __m128i) -> __m128i {
+            _mm_mulhi_epu16(a, b)
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn mulhi_epu16_avx2(avx2: Avx2, a: __m256i, b: __m256i) -> __m256i {
+            _mm256_mulhi_epu16(a, b)
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn unpack_epi8_avx2(avx2: Avx2, a: __m256i) -> (__m256i, __m256i) {
+            let zero = _mm256_setzero_si256();
+            (_mm256_unpacklo_epi8(a, zero), _mm256_unpackhi_epi8(a, zero))
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn packus_epi16_avx2(avx2: Avx2, lo: __m256i, hi: __m256i) -> __m256i {
+            _mm256_packus_epi16(lo, hi)
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn mulhi_epu16_avx512(avx512: Avx512, a: __m512i, b: __m512i) -> __m512i {
+            _mm512_mulhi_epu16(a, b)
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn unpack_epi8_avx512(avx512: Avx512, a: __m512i) -> (__m512i, __m512i) {
+            let zero = _mm512_setzero_si512();
+            (_mm512_unpacklo_epi8(a, zero), _mm512_unpackhi_epi8(a, zero))
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn packus_epi16_avx512(avx512: Avx512, lo: __m512i, hi: __m512i) -> __m512i {
+            _mm512_packus_epi16(lo, hi)
+        }
+    );
+}
+
+/// `((x >> 8) + x) >> 8`, the rounded `/ 255` of `x = a * b + 0x80`. One pmulhuw on x86: `(x * 0x0101) >> 16` is the
+/// same for every `x <= 255 * 255 + 0x80`.
+#[inline(always)]
+#[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables, reason = "x86 only kernel"))]
+fn div255_u16x8<S: Simd>(simd: S, x: u16x8<S>) -> u16x8<S> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(sse2) = simd.level().as_sse2() {
+        let e = simd.splat_u16x8(0x0101).into();
+        return x86_kernels::mulhi_epu16_sse2(sse2, x.into(), e).simd_into(simd);
+    }
+    (x + (x >> 8)) >> 8
+}
+
+/// [`div255_u16x8`] for 16 lanes.
+#[inline(always)]
+#[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables, reason = "x86 only kernel"))]
+fn div255_u16x16<S: Simd>(simd: S, x: u16x16<S>) -> u16x16<S> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx2) = simd.level().as_avx2() {
+        let e = simd.splat_u16x16(0x0101).into();
+        return x86_kernels::mulhi_epu16_avx2(avx2, x.into(), e).simd_into(simd);
+    }
+    (x + (x >> 8)) >> 8
+}
+
+/// [`div255_u16x8`] for 32 lanes.
+#[inline(always)]
+#[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables, reason = "x86 only kernel"))]
+fn div255_u16x32<S: Simd>(simd: S, x: u16x32<S>) -> u16x32<S> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx512) = simd.level().as_avx512() {
+        let e = simd.splat_u16x32(0x0101).into();
+        return x86_kernels::mulhi_epu16_avx512(avx512, x.into(), e).simd_into(simd);
+    }
+    (x + (x >> 8)) >> 8
+}
+
+/// The bytes of each 128-bit block widened to u16, as (low 8 bytes, high 8 bytes) of each block.
+/// [`pack_within_blocks_u16x8`] reverses it. With one block, it is `widen`.
+#[inline(always)]
+fn unpack_within_blocks_u8x16<S: Simd>(simd: S, x: u8x16<S>) -> (u16x8<S>, u16x8<S>) {
+    simd.widen_u8x16(x)
+}
+
+/// [`unpack_within_blocks_u8x16`] for 2 blocks: vpunpcklbw, vpunpckhbw on AVX2, unlike `widen` which splits the whole
+/// vector in halves.
+#[inline(always)]
+fn unpack_within_blocks_u8x32<S: Simd>(simd: S, x: u8x32<S>) -> (u16x16<S>, u16x16<S>) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx2) = simd.level().as_avx2() {
+        let (lo, hi) = x86_kernels::unpack_epi8_avx2(avx2, x.into());
+        return (lo.simd_into(simd), hi.simd_into(simd));
+    }
+    let (a, b) = simd.split_u8x32(x);
+    let (a_lo, a_hi) = unpack_within_blocks_u8x16(simd, a);
+    let (b_lo, b_hi) = unpack_within_blocks_u8x16(simd, b);
+    (simd.combine_u16x8(a_lo, b_lo), simd.combine_u16x8(a_hi, b_hi))
+}
+
+/// [`unpack_within_blocks_u8x16`] for 4 blocks.
+#[inline(always)]
+fn unpack_within_blocks_u8x64<S: Simd>(simd: S, x: u8x64<S>) -> (u16x32<S>, u16x32<S>) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx512) = simd.level().as_avx512() {
+        let (lo, hi) = x86_kernels::unpack_epi8_avx512(avx512, x.into());
+        return (lo.simd_into(simd), hi.simd_into(simd));
+    }
+    let (a, b) = simd.split_u8x64(x);
+    let (a_lo, a_hi) = unpack_within_blocks_u8x32(simd, a);
+    let (b_lo, b_hi) = unpack_within_blocks_u8x32(simd, b);
+    (simd.combine_u16x16(a_lo, b_lo), simd.combine_u16x16(a_hi, b_hi))
+}
+
+/// Saturating packs `lo` and `hi`, made by [`unpack_within_blocks_u8x16`], back to bytes.
+#[inline(always)]
+fn pack_within_blocks_u16x8<S: Simd>(simd: S, lo: u16x8<S>, hi: u16x8<S>) -> u8x16<S> {
+    simd.saturating_narrow_u16x8(lo, hi)
+}
+
+/// [`pack_within_blocks_u16x8`] for 2 blocks.
+#[inline(always)]
+fn pack_within_blocks_u16x16<S: Simd>(simd: S, lo: u16x16<S>, hi: u16x16<S>) -> u8x32<S> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx2) = simd.level().as_avx2() {
+        return x86_kernels::packus_epi16_avx2(avx2, lo.into(), hi.into()).simd_into(simd);
+    }
+    let (lo_a, lo_b) = simd.split_u16x16(lo);
+    let (hi_a, hi_b) = simd.split_u16x16(hi);
+    simd.combine_u8x16(pack_within_blocks_u16x8(simd, lo_a, hi_a), pack_within_blocks_u16x8(simd, lo_b, hi_b))
+}
+
+/// [`pack_within_blocks_u16x8`] for 4 blocks.
+#[inline(always)]
+fn pack_within_blocks_u16x32<S: Simd>(simd: S, lo: u16x32<S>, hi: u16x32<S>) -> u8x64<S> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx512) = simd.level().as_avx512() {
+        return x86_kernels::packus_epi16_avx512(avx512, lo.into(), hi.into()).simd_into(simd);
+    }
+    let (lo_a, lo_b) = simd.split_u16x32(lo);
+    let (hi_a, hi_b) = simd.split_u16x32(hi);
+    simd.combine_u8x32(pack_within_blocks_u16x16(simd, lo_a, hi_a), pack_within_blocks_u16x16(simd, lo_b, hi_b))
+}
+
+/// NEON instructions LLVM doesn't find from the portable code: the rounded `/ 255` and narrow of `x = a * b` in one
+/// vraddhn of `x` and `vrshr(x, 8)`, as `(x + ((x + 0x80) >> 8) + 0x80) >> 8` is `((y >> 8) + y) >> 8` of
+/// `y = x + 0x80`.
+#[cfg(target_arch = "aarch64")]
+mod neon_kernels {
+    use core::arch::aarch64::*;
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn unorm_mult_u8x16(neon: Neon, a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+            let lo = vmull_u8(vget_low_u8(a), vget_low_u8(b));
+            let hi = vmull_high_u8(a, b);
+            let res = vraddhn_u16(lo, vrshrq_n_u16::<8>(lo));
+            vraddhn_high_u16(res, hi, vrshrq_n_u16::<8>(hi))
+        }
+    );
+}
+
+/// `a * b / 255` rounded, for each byte.
+#[inline(always)]
+fn unorm_mult_u8x16<S: Simd>(simd: S, a: u8x16<S>, b: u8x16<S>) -> u8x16<S> {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(neon) = simd.level().as_neon() {
+        return neon_kernels::unorm_mult_u8x16(neon, a.into(), b.into()).simd_into(simd);
+    }
+    let (a_lo, a_hi) = unpack_within_blocks_u8x16(simd, a);
+    let (b_lo, b_hi) = unpack_within_blocks_u8x16(simd, b);
+    // Can't overflow: 255 * 255 + 0x80 fits in a u16
+    let lo = div255_u16x8(simd, a_lo * b_lo + 0x0080);
+    let hi = div255_u16x8(simd, a_hi * b_hi + 0x0080);
+    pack_within_blocks_u16x8(simd, lo, hi)
+}
+
+/// [`unorm_mult_u8x16`] for 32 bytes.
+#[inline(always)]
+fn unorm_mult_u8x32<S: Simd>(simd: S, a: u8x32<S>, b: u8x32<S>) -> u8x32<S> {
+    let (a_lo, a_hi) = unpack_within_blocks_u8x32(simd, a);
+    let (b_lo, b_hi) = unpack_within_blocks_u8x32(simd, b);
+    let lo = div255_u16x16(simd, a_lo * b_lo + 0x0080);
+    let hi = div255_u16x16(simd, a_hi * b_hi + 0x0080);
+    pack_within_blocks_u16x16(simd, lo, hi)
+}
+
+/// [`unorm_mult_u8x16`] for 64 bytes.
+#[inline(always)]
+fn unorm_mult_u8x64<S: Simd>(simd: S, a: u8x64<S>, b: u8x64<S>) -> u8x64<S> {
+    let (a_lo, a_hi) = unpack_within_blocks_u8x64(simd, a);
+    let (b_lo, b_hi) = unpack_within_blocks_u8x64(simd, b);
+    let lo = div255_u16x32(simd, a_lo * b_lo + 0x0080);
+    let hi = div255_u16x32(simd, a_hi * b_hi + 0x0080);
+    pack_within_blocks_u16x32(simd, lo, hi)
+}
+
+/// [`egui_blend_u8_simd`] on a whole vector of pixels, `$alpha_compl` being `255 - src.a` in each byte of each pixel.
+/// `$unorm_mult` is the [`unorm_mult_u8x16`] for the width of the vectors.
+macro_rules! egui_blend_pixels {
+    ($simd:ident, $src:expr, $dst:expr, $alpha_compl:expr, $unorm_mult:ident, $saturating_add:ident) => {
+        // dst * alpha_compl / 255, then dst.saturating_add(src)
+        $simd.$saturating_add($unorm_mult($simd, $dst, $alpha_compl), $src)
+    };
+}
+
+/// The [`egui_blend_u8_slice_src_simd`] loop over vectors of `$px` pixels, evaluates to the dst pixels left. `$srcs`
+/// iterates the src pixels by `[[u8; 4]; $px]`, each one is multiplied by `$mul` (an `Option<[u8; 4]>`) before being
+/// drawn. `$splat_u32` is the splat of a `$u8s` seen as u32.
+macro_rules! egui_blend_chunks {
+    (
+        $simd:ident, $srcs:expr, $mul:expr, $dst:expr, $px:literal, $u8s:ident, $splat_u32:ident, $swizzle:ident,
+        $not:ident, $unorm_mult:ident, $saturating_add:ident
+    ) => {{
+        // the alpha of each pixel in its 4 bytes
+        let alpha_idx: $u8s<S> = core::array::from_fn(|i| (i % 16) as u8 | 3).simd_into($simd);
+        let mul: Option<$u8s<S>> = $mul.map(|mul| $simd.$splat_u32(u32::from_le_bytes(mul)).bitcast());
+        let (dst_chunks, dst) = $dst.as_chunks_mut::<$px>();
+        // dst first: zip pulls from its first iterator before the second, so `$srcs` (that can call a `tint_fn`) is
+        // only pulled for an existing dst chunk
+        for (dst, src) in dst_chunks.iter_mut().zip($srcs) {
+            let src: [[u8; 4]; $px] = src;
+            let src: [u8; $px * 4] = src.as_flattened().try_into().unwrap();
+            let mut src: $u8s<S> = src.simd_into($simd);
+            if let Some(mul) = mul {
+                src = $unorm_mult($simd, src, mul);
+            }
+            let dst: &mut [u8; $px * 4] = dst.as_flattened_mut().try_into().unwrap();
+            let alpha_compl = $simd.$not($simd.$swizzle(src, alpha_idx));
+            let res = egui_blend_pixels!(
+                $simd,
+                src,
+                $u8s::<S>::simd_from($simd, *dst),
+                alpha_compl,
+                $unorm_mult,
+                $saturating_add
+            );
+            res.store_array(dst);
+        }
+        dst
+    }};
+}
+
+/// Draws each `src[i]` over `dst[i]`, like `reference::egui_blend_u8_slice` and [`egui_blend_u8_simd`].
+#[inline(always)]
+pub fn egui_blend_u8_slice_simd<S: Simd>(simd: S, src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
+    // inlined with a constant None: no tinting left in the code
+    egui_blend_u8_slice_tinted_simd(simd, src, None, dst);
+}
+
+/// Draws each `src[i] * tint` (as unorm) over `dst[i]`, like `reference::egui_blend_u8_slice_tinted`, or
+/// each `src[i]` without a tint.
+#[inline(always)]
+pub fn egui_blend_u8_slice_tinted_simd<S: Simd>(
+    simd: S,
+    src: &[[u8; 4]],
+    tint: Option<[u8; 4]>,
+    dst: &mut [[u8; 4]],
+) {
+    assert_eq!(src.len(), dst.len());
+    egui_blend_u8_slice_src_simd(simd, src, tint, dst);
+}
+
+/// Draws `src * tint_fn()` (as unorm) over each `dst[i]`, calling `tint_fn` once per pixel in order, like
+/// `reference::egui_blend_u8_slice_one_src_tinted_fn`.
+#[inline(always)]
+pub fn egui_blend_u8_slice_one_src_tinted_fn_simd<S: Simd>(
+    simd: S,
+    src: [u8; 4],
+    tint_fn: impl FnMut() -> [u8; 4],
+    dst: &mut [[u8; 4]],
+) {
+    // unorm_mult(255, t) == t, and untextured shapes have a white src
+    let src = (src != [255; 4]).then_some(src);
+    egui_blend_u8_slice_src_simd(simd, TintFn(tint_fn), src, dst);
+}
+
+/// Where the src pixels of [`egui_blend_u8_slice_src_simd`] come from: a slice as long as dst, or a [`TintFn`].
+trait SrcPixels {
+    /// The next pixels by `N`, for the chunks of dst
+    fn chunks<const N: usize>(&mut self) -> impl Iterator<Item = [[u8; 4]; N]>;
+
+    /// The pixels left, one by one
+    fn pixels(self) -> impl Iterator<Item = [u8; 4]>;
+}
+
+impl SrcPixels for &[[u8; 4]] {
+    #[inline(always)]
+    fn chunks<const N: usize>(&mut self) -> impl Iterator<Item = [[u8; 4]; N]> {
+        let (chunks, rest) = self.as_chunks::<N>();
+        *self = rest;
+        chunks.iter().copied()
+    }
+
+    #[inline(always)]
+    fn pixels(self) -> impl Iterator<Item = [u8; 4]> {
+        self.iter().copied()
+    }
+}
+
+/// The src pixels from a `tint_fn`, called once per pixel in order.
+struct TintFn<F>(F);
+
+impl<F: FnMut() -> [u8; 4]> SrcPixels for TintFn<F> {
+    #[inline(always)]
+    fn chunks<const N: usize>(&mut self) -> impl Iterator<Item = [[u8; 4]; N]> {
+        core::iter::repeat_with(|| core::array::from_fn(|_| (self.0)()))
+    }
+
+    #[inline(always)]
+    fn pixels(self) -> impl Iterator<Item = [u8; 4]> {
+        core::iter::repeat_with(self.0)
+    }
+}
+
+/// Draws each `srcs` pixel times `mul` (as unorm, when not `None`) over `dst[i]`.
+///
+/// One vector at a time: 16 pixels on AVX-512, 8 on AVX2, 4 on SSE4.2 and NEON, then the smaller widths for the
+/// rest, then one by one.
+#[inline(always)]
+fn egui_blend_u8_slice_src_simd<S: Simd>(
+    simd: S,
+    mut srcs: impl SrcPixels,
+    mul: Option<[u8; 4]>,
+    dst: &mut [[u8; 4]],
+) {
+    // Only with 512-bit vectors: elsewhere u8x64 is 2 or 4 vectors and the SSE4.2 body would run out of registers
+    let dst = if <S::u32s as SimdBase<S>>::LEN >= 16 {
+        egui_blend_chunks!(
+            simd,
+            srcs.chunks::<16>(),
+            mul,
+            dst,
+            16,
+            u8x64,
+            splat_u32x16,
+            swizzle_dyn_within_blocks_u8x64,
+            not_u8x64,
+            unorm_mult_u8x64,
+            saturating_add_u8x64
+        )
+    } else {
+        dst
+    };
+
+    // Only with 256-bit vectors or wider: on SSE4.2 and NEON the 2x unroll takes as many instructions per pixel as
+    // the 4 pixel loop, for more code
+    let dst = if <S::u32s as SimdBase<S>>::LEN >= 8 {
+        egui_blend_chunks!(
+            simd,
+            srcs.chunks::<8>(),
+            mul,
+            dst,
+            8,
+            u8x32,
+            splat_u32x8,
+            swizzle_dyn_within_blocks_u8x32,
+            not_u8x32,
+            unorm_mult_u8x32,
+            saturating_add_u8x32
+        )
+    } else {
+        dst
+    };
+
+    let dst = egui_blend_chunks!(
+        simd,
+        srcs.chunks::<4>(),
+        mul,
+        dst,
+        4,
+        u8x16,
+        splat_u32x4,
+        swizzle_dyn_within_blocks_u8x16,
+        not_u8x16,
+        unorm_mult_u8x16,
+        saturating_add_u8x16
+    );
+
+    // dst first, as in egui_blend_chunks!
+    for (dst, src) in dst.iter_mut().zip(srcs.pixels()) {
+        let src = match mul {
+            Some(mul) => unorm_mult4x4_simd(simd, src, mul),
+            None => src,
+        };
+        *dst = egui_blend_u8_simd(simd, src, *dst);
+    }
+}
+
+/// The [`egui_blend_u8_slice_one_src_simd`] loop over vectors of `$px` pixels, evaluates to the dst pixels left.
+/// `$src` is the src pixel splat in a `$u8s`, `$alpha_compl` its `255 - a` splat in a `$u8s`.
+macro_rules! egui_blend_one_src_chunks {
+    (
+        $simd:ident, $src:expr, $alpha_compl:expr, $dst:expr, $px:literal, $u8s:ident, $simd_eq:ident,
+        $all_true:ident, $unorm_mult:ident, $saturating_add:ident
+    ) => {{
+        let src: $u8s<S> = $src;
+        let (chunks, rest) = $dst.as_chunks_mut::<$px>();
+
+        if src[3] == 0 {
+            // Only need to saturating_add src to dst
+            for dst in chunks {
+                let dst: &mut [u8; $px * 4] = dst.as_flattened_mut().try_into().unwrap();
+                let res = $simd.$saturating_add($u8s::<S>::simd_from($simd, *dst), src);
+                res.store_array(dst);
+            }
         } else {
-            return &[AvailableImpl::Sse41(SSE41), AvailableImpl::Generic(GENERIC)];
-        }
-    }
-
-    #[cfg(all(target_arch = "aarch64", feature = "std"))]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        const NEON: neon::NeonImpl = unsafe { neon::NeonImpl::new() };
-        return &[AvailableImpl::Neon(NEON), AvailableImpl::Generic(GENERIC)];
-    }
-
-    &[AvailableImpl::Generic(GENERIC)]
-}
-
-impl Default for AvailableImpl {
-    /// Returns the most performant available implementation
-    fn default() -> Self {
-        *available_instrs().first().expect("at least one impl")
-    }
-}
-
-impl core::fmt::Display for AvailableImpl {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Generic(_) => f.write_str("Generic"),
-            #[cfg(all(target_arch = "x86_64", feature = "std"))]
-            Self::Sse41(_) => f.write_str("Sse41"),
-            #[cfg(all(target_arch = "x86_64", feature = "std"))]
-            Self::Avx2(_) => f.write_str("Avx2"),
-            #[cfg(all(target_arch = "aarch64", feature = "std"))]
-            Self::Neon(_) => f.write_str("Neon"),
-        }
-    }
-}
-
-impl core::fmt::Debug for AvailableImpl {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(&self, f)
-    }
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! dispatch_simd_impl {
-    (|$simd_impl:ident| $body:expr) => {
-        $crate::dispatch_simd_impl!($crate::color::AvailableImpl::default(), |$simd_impl| $body)
-    };
-    ($available_impl:expr, |$simd_impl:ident| $body:expr) => {
-        match $available_impl {
-            $crate::color::AvailableImpl::Generic(i) => {
-                i.dispatch(|$simd_impl: $crate::color::GenericImpl| $body)
-            }
-            #[cfg(all(target_arch = "x86_64", feature = "std"))]
-            $crate::color::AvailableImpl::Sse41(i) => {
-                i.dispatch(|$simd_impl: $crate::color::sse41::Sse41Impl| $body)
-            }
-            #[cfg(all(target_arch = "x86_64", feature = "std"))]
-            $crate::color::AvailableImpl::Avx2(i) => {
-                i.dispatch(|$simd_impl: $crate::color::avx2::Avx2Impl| $body)
-            }
-            #[cfg(all(target_arch = "aarch64", feature = "std"))]
-            $crate::color::AvailableImpl::Neon(i) => {
-                i.dispatch(|$simd_impl: $crate::color::neon::NeonImpl| $body)
+            let alpha_compl: $u8s<S> = $alpha_compl;
+            // Shapes are mostly filled over a uniform background (window fills and their shadows), where the dst
+            // pixels are often the same as the previous ones: reuse their result. Blending over zeroed pixels gives
+            // src.
+            let mut last_dst = $u8s::<S>::splat($simd, 0);
+            let mut last_res = src;
+            for dst in chunks {
+                let dst: &mut [u8; $px * 4] = dst.as_flattened_mut().try_into().unwrap();
+                let dst_v = $u8s::<S>::simd_from($simd, *dst);
+                if !$simd.$all_true($simd.$simd_eq(dst_v, last_dst)) {
+                    last_res = egui_blend_pixels!(
+                        $simd,
+                        src,
+                        dst_v,
+                        alpha_compl,
+                        $unorm_mult,
+                        $saturating_add
+                    );
+                    last_dst = dst_v;
+                }
+                last_res.store_array(dst);
             }
         }
-    };
+        rest
+    }};
 }
 
-/// This trait holds performance sensitive methods that often can be writing in more architecture
-/// dependent specialized versions
+/// Draws `src` over each `dst[i]`, like `reference::egui_blend_u8_slice_one_src` and [`egui_blend_u8_simd`].
 ///
-/// All methods of this trait contains a generic implementation
-pub(crate) trait SelectedImpl: Copy + Sync + Send + 'static {
-    /// Trick the compiler into compiling `f` with the same target_feature as this impl.
-    #[inline]
-    fn dispatch<R>(self, f: impl FnOnce(Self) -> R) -> R {
-        f(self)
+/// One vector at a time: 16 pixels on AVX-512, 8 on AVX2, 4 on SSE4.2 and NEON, then the smaller widths for the
+/// rest, then one by one.
+#[inline(always)]
+pub fn egui_blend_u8_slice_one_src_simd<S: Simd>(simd: S, src: [u8; 4], dst: &mut [[u8; 4]]) {
+    let src32 = u32::from_le_bytes(src);
+    let alpha_compl = 0xFF ^ src[3];
+
+    let dst = if <S::u32s as SimdBase<S>>::LEN >= 16 {
+        egui_blend_one_src_chunks!(
+            simd,
+            simd.splat_u32x16(src32).bitcast(),
+            simd.splat_u8x64(alpha_compl),
+            dst,
+            16,
+            u8x64,
+            simd_eq_u8x64,
+            all_true_mask8x64,
+            unorm_mult_u8x64,
+            saturating_add_u8x64
+        )
+    } else {
+        dst
+    };
+    let dst = if <S::u32s as SimdBase<S>>::LEN >= 8 {
+        egui_blend_one_src_chunks!(
+            simd,
+            simd.splat_u32x8(src32).bitcast(),
+            simd.splat_u8x32(alpha_compl),
+            dst,
+            8,
+            u8x32,
+            simd_eq_u8x32,
+            all_true_mask8x32,
+            unorm_mult_u8x32,
+            saturating_add_u8x32
+        )
+    } else {
+        dst
+    };
+    let dst = egui_blend_one_src_chunks!(
+        simd,
+        simd.splat_u32x4(src32).bitcast(),
+        simd.splat_u8x16(alpha_compl),
+        dst,
+        4,
+        u8x16,
+        simd_eq_u8x16,
+        all_true_mask8x16,
+        unorm_mult_u8x16,
+        saturating_add_u8x16
+    );
+
+    for dst in dst {
+        *dst = egui_blend_u8_simd(simd, src, *dst);
+    }
+}
+
+/// The scalar versions of the `_simd` functions, what they are tested against.
+#[cfg(test)]
+mod reference {
+    use super::Vec4;
+
+    /// Rounded 0..255 floats to bytes. Prefer [`vec4_255_to_u8x4_simd`] in hot code.
+    #[inline(always)]
+    pub(crate) fn vec4_255_to_u8x4(v: &Vec4) -> [u8; 4] {
+        let v = v.clamp(Vec4::ZERO, Vec4::splat(255.0)) + 0.5;
+        [v.x as u8, v.y as u8, v.z as u8, v.w as u8]
     }
 
-    fn egui_blend_u8_slice(self, src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
+    /// transforms 4 bytes RGBA into 8 bytes 0R0G0B0A
+    #[inline(always)]
+    pub(crate) fn as_color16(color: u32) -> u64 {
+        let x = color as u64;
+        let x = ((x & 0xFFFF0000) << 16) | (x & 0xFFFF);
+        ((x & 0x0000FF000000FF00) << 8) | (x & 0x000000FF000000FF)
+    }
+
+    #[inline(always)]
+    // Jerry R. Van Aken - Alpha Blending with No Division Operations https://arxiv.org/pdf/2202.02864
+    // Input should be 0..255, is multiplied as if it were 0..1f
+    pub(crate) fn unorm_mult(mut a: u32, b: u32) -> u32 {
+        a *= b;
+        a += 0x80;
+        a += a >> 8;
+        a >> 8
+    }
+
+    pub(crate) fn egui_blend_u8_slice(src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
         for (pixel, src) in dst.iter_mut().zip(src) {
-            *pixel = self.egui_blend_u8(*src, *pixel);
+            *pixel = egui_blend_u8(*src, *pixel);
         }
     }
     /// dst[i] = blend(src * tint_fn(), dst[i]) // As unorm
     /// blend fn is (ONE, ONE_MINUS_SRC_ALPHA)
-    fn egui_blend_u8_slice_one_src_tinted_fn(
-        self,
+    pub(crate) fn egui_blend_u8_slice_one_src_tinted_fn(
         src: [u8; 4],
         mut tint_fn: impl FnMut() -> [u8; 4],
         dst: &mut [[u8; 4]],
@@ -136,32 +627,32 @@ pub(crate) trait SelectedImpl: Copy + Sync + Send + 'static {
             let src = if src == [255; 4] {
                 tint_fn()
             } else {
-                self.unorm_mult4x4(tint_fn(), src)
+                unorm_mult4x4(tint_fn(), src)
             };
-            *pixel = self.egui_blend_u8(src, *pixel);
+            *pixel = egui_blend_u8(src, *pixel);
         }
     }
 
     /// dst[i] = blend(src[i] * tint, dst[i]) // As unorm
     /// blend fn is (ONE, ONE_MINUS_SRC_ALPHA)
-    fn egui_blend_u8_slice_tinted(self, src: &[[u8; 4]], tint: [u8; 4], dst: &mut [[u8; 4]]) {
+    pub(crate) fn egui_blend_u8_slice_tinted(src: &[[u8; 4]], tint: [u8; 4], dst: &mut [[u8; 4]]) {
         for (pixel, tex_color) in dst.iter_mut().zip(src) {
-            *pixel = self.egui_blend_u8(self.unorm_mult4x4(tint, *tex_color), *pixel);
+            *pixel = egui_blend_u8(unorm_mult4x4(tint, *tex_color), *pixel);
         }
     }
 
     /// dst[i] = blend(src, dst[i])
     /// blend fn is (ONE, ONE_MINUS_SRC_ALPHA)
-    fn egui_blend_u8_slice_one_src(self, src: [u8; 4], dst: &mut [[u8; 4]]) {
+    pub(crate) fn egui_blend_u8_slice_one_src(src: [u8; 4], dst: &mut [[u8; 4]]) {
         for pixel in dst {
-            *pixel = self.egui_blend_u8(src, *pixel);
+            *pixel = egui_blend_u8(src, *pixel);
         }
     }
 
     // https://www.lgfae.com/posts/2025-09-01-AlphaBlendWithSIMD.html
     /// blend fn is (ONE, ONE_MINUS_SRC_ALPHA)
     #[inline(always)]
-    fn egui_blend_u8(self, src: [u8; 4], mut dst: [u8; 4]) -> [u8; 4] {
+    pub(crate) fn egui_blend_u8(src: [u8; 4], mut dst: [u8; 4]) -> [u8; 4] {
         let a = src[3];
         if a == 255 {
             return src;
@@ -190,7 +681,7 @@ pub(crate) trait SelectedImpl: Copy + Sync + Send + 'static {
     }
 
     #[inline(always)]
-    fn unorm_mult4x4(self, a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    pub(crate) fn unorm_mult4x4(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
         [
             unorm_mult(a[0] as u32, b[0] as u32) as u8,
             unorm_mult(a[1] as u32, b[1] as u32) as u8,
@@ -202,26 +693,9 @@ pub(crate) trait SelectedImpl: Copy + Sync + Send + 'static {
     /// Rounded 0..1 floats to 0..255 bytes. Hot in gradients (once per pixel), where the 4 saturating `as u8` casts
     /// of the generic version are the main cost.
     #[inline(always)]
-    fn vec4_to_u8x4(self, v: &Vec4) -> [u8; 4] {
-        self.vec4_255_to_u8x4(&(*v * 255.0))
+    pub(crate) fn vec4_to_u8x4(v: &Vec4) -> [u8; 4] {
+        vec4_255_to_u8x4(&(*v * 255.0))
     }
-
-    /// Rounded 0..255 floats to bytes. Hot in bilinear sampling (once per pixel).
-    #[inline(always)]
-    fn vec4_255_to_u8x4(self, v: &Vec4) -> [u8; 4] {
-        vec4_255_to_u8x4(v)
-    }
-}
-#[derive(Clone, Copy)]
-pub(crate) struct GenericImpl;
-
-impl SelectedImpl for GenericImpl {}
-
-/// Rounded 0..255 floats to bytes. Prefer [`SelectedImpl::vec4_255_to_u8x4`] in hot code.
-#[inline(always)]
-pub fn vec4_255_to_u8x4(v: &Vec4) -> [u8; 4] {
-    let v = v.clamp(Vec4::ZERO, Vec4::splat(255.0)) + 0.5;
-    [v.x as u8, v.y as u8, v.z as u8, v.w as u8]
 }
 
 #[inline(always)]
@@ -240,33 +714,15 @@ pub fn u8x4_to_vec4_255(v: &[u8; 4]) -> Vec4 {
     vec4(v[0] as f32, v[1] as f32, v[2] as f32, v[3] as f32)
 }
 
-/// transforms 4 bytes RGBA into 8 bytes 0R0G0B0A
-#[inline(always)]
-pub fn as_color16(color: u32) -> u64 {
-    let x = color as u64;
-    let x = ((x & 0xFFFF0000) << 16) | (x & 0xFFFF);
-    ((x & 0x0000FF000000FF00) << 8) | (x & 0x000000FF000000FF)
-}
-
-#[inline(always)]
-// Jerry R. Van Aken - Alpha Blending with No Division Operations https://arxiv.org/pdf/2202.02864
-// Input should be 0..255, is multiplied as if it were 0..1f
-pub fn unorm_mult(mut a: u32, b: u32) -> u32 {
-    a *= b;
-    a += 0x80;
-    a += a >> 8;
-    a >> 8
-}
-
 #[inline(always)]
 pub fn swizzle_rgba_bgra(a: [u8; 4]) -> [u8; 4] {
     [a[2], a[1], a[0], a[3]]
 }
 
-/// Checks that `simd_impl` gives exactly the same results as [`GenericImpl`] on pseudo random data,
+/// Checks that the `_simd` functions give exactly the same results as [`reference`] on pseudo random data,
 /// for every slice length up to 40 so that all the SIMD loop tails are covered.
 #[cfg(test)]
-pub(crate) fn assert_matches_generic(simd_impl: impl SelectedImpl) {
+fn assert_matches_generic<S: Simd>(simd: S) {
     use alloc::vec::Vec;
 
     fn pseudo_random_pixels(seed: &mut u32, n: usize) -> Vec<[u8; 4]> {
@@ -321,8 +777,8 @@ pub(crate) fn assert_matches_generic(simd_impl: impl SelectedImpl) {
         let get = |i: usize| chunk.get(i).copied().unwrap_or(0.25);
         let v = vec4(get(0), get(1), get(2), get(3));
         assert_eq!(
-            simd_impl.vec4_to_u8x4(&v),
-            GenericImpl.vec4_to_u8x4(&v),
+            vec4_to_u8x4_simd(simd, &v),
+            reference::vec4_to_u8x4(&v),
             "vec4_to_u8x4 {v:?}"
         );
     }
@@ -350,23 +806,23 @@ pub(crate) fn assert_matches_generic(simd_impl: impl SelectedImpl) {
             let [r, g, b, _] = one[0];
             for one_src in [one[0], [r, g, b, 0], [r, g, b, 255], [255; 4]] {
                 let (mut a, mut b) = (dst.clone(), dst.clone());
-                simd_impl.egui_blend_u8_slice(&src, &mut a);
-                GenericImpl.egui_blend_u8_slice(&src, &mut b);
+                egui_blend_u8_slice_simd(simd, &src, &mut a);
+                reference::egui_blend_u8_slice(&src, &mut b);
                 assert_eq!(a, b, "egui_blend_u8_slice n={n}");
 
                 let (mut a, mut b) = (dst.clone(), dst.clone());
-                simd_impl.egui_blend_u8_slice_tinted(&src, one[1], &mut a);
-                GenericImpl.egui_blend_u8_slice_tinted(&src, one[1], &mut b);
+                egui_blend_u8_slice_tinted_simd(simd, &src, Some(one[1]), &mut a);
+                reference::egui_blend_u8_slice_tinted(&src, one[1], &mut b);
                 assert_eq!(a, b, "egui_blend_u8_slice_tinted n={n}");
 
                 let (mut a, mut b) = (dst.clone(), dst.clone());
                 let (mut ta, mut tb) = (tints.iter(), tints.iter());
-                simd_impl.egui_blend_u8_slice_one_src_tinted_fn(
+                egui_blend_u8_slice_one_src_tinted_fn_simd(simd, 
                     one_src,
                     || *ta.next().unwrap(),
                     &mut a,
                 );
-                GenericImpl.egui_blend_u8_slice_one_src_tinted_fn(
+                reference::egui_blend_u8_slice_one_src_tinted_fn(
                     one_src,
                     || *tb.next().unwrap(),
                     &mut b,
@@ -374,10 +830,38 @@ pub(crate) fn assert_matches_generic(simd_impl: impl SelectedImpl) {
                 assert_eq!(a, b, "egui_blend_u8_slice_one_src_tinted_fn n={n}");
 
                 let (mut a, mut b) = (dst.clone(), dst.clone());
-                simd_impl.egui_blend_u8_slice_one_src(one_src, &mut a);
-                GenericImpl.egui_blend_u8_slice_one_src(one_src, &mut b);
+                egui_blend_u8_slice_one_src_simd(simd, one_src, &mut a);
+                reference::egui_blend_u8_slice_one_src(one_src, &mut b);
                 assert_eq!(a, b, "egui_blend_u8_slice_one_src n={n}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every level this CPU has, from the baseline to the best one
+    #[test]
+    fn simd_matches_reference() {
+        let level = fearless_simd::Level::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            if let Some(simd) = level.as_sse2() {
+                simd.vectorize(|| assert_matches_generic(simd));
+            }
+            if let Some(simd) = level.as_sse4_2() {
+                simd.vectorize(|| assert_matches_generic(simd));
+            }
+            if let Some(simd) = level.as_avx2() {
+                simd.vectorize(|| assert_matches_generic(simd));
+            }
+            if let Some(simd) = level.as_avx512() {
+                simd.vectorize(|| assert_matches_generic(simd));
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        fearless_simd::dispatch!(level, simd => assert_matches_generic(simd));
     }
 }

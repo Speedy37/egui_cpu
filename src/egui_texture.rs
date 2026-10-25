@@ -1,9 +1,11 @@
 use alloc::vec::Vec;
 use egui::{Color32, TextureFilter, TextureOptions, Vec2, vec2};
 
+use fearless_simd::Simd;
+
 use crate::{
     ColorFieldOrder,
-    color::{SelectedImpl, swizzle_rgba_bgra, u8x4_to_vec4_255},
+    color::{swizzle_rgba_bgra, u8x4_to_vec4_255, vec4_255_to_u8x4_simd},
 };
 
 pub struct EguiTexture {
@@ -59,7 +61,7 @@ impl EguiTexture {
     }
 
     #[inline(always)]
-    pub fn sample_bilinear(&self, simd_impl: impl SelectedImpl, uv: Vec2) -> [u8; 4] {
+    pub fn sample_bilinear(&self, simd: impl Simd, uv: Vec2) -> [u8; 4] {
         if uv == Vec2::ZERO {
             return self.uv_zero_val;
         }
@@ -116,6 +118,6 @@ impl EguiTexture {
         let w11 = fx * fy;
 
         // The weights sum to 1, so this stays in 0..255
-        simd_impl.vec4_255_to_u8x4(&(v00 * w00 + v01 * w01 + v10 * w10 + v11 * w11))
+        vec4_255_to_u8x4_simd(simd, &(v00 * w00 + v01 * w01 + v10 * w10 + v11 * w11))
     }
 }

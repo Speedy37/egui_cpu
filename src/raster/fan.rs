@@ -1,8 +1,11 @@
 use alloc::vec::Vec;
 use egui::{Vec2, epaint::Vertex};
 
+use fearless_simd::Simd;
+
 use crate::{
-    BufferMutRef, SelectedImpl,
+    BufferMutRef,
+    color::egui_blend_u8_slice_one_src_simd,
     math::i64vec2::{I64Vec2, i64vec2},
     raster::{
         bary::{SingleStep, is_top_left, orient2d},
@@ -131,7 +134,7 @@ impl ConvexFan {
 
 /// Fills the fan with a constant color.
 pub fn draw_convex_fan<const SUBPIX_BITS: i32>(
-    simd_impl: impl SelectedImpl,
+    simd: impl Simd,
     buffer: &mut BufferMutRef,
     clip_bounds: [I64Vec2; 2],
     fan: &ConvexFan,
@@ -203,7 +206,7 @@ pub fn draw_convex_fan<const SUBPIX_BITS: i32>(
                 ss_y as u32,
             );
             if alpha_blend {
-                simd_impl.egui_blend_u8_slice_one_src(color, dst);
+                egui_blend_u8_slice_one_src_simd(simd, color, dst);
             } else {
                 dst.fill(color);
             }
@@ -222,7 +225,6 @@ mod tests {
     use super::*;
     use crate::{
         ColorFieldOrder,
-        color::{AvailableImpl, GenericImpl},
         egui_texture::EguiTexture,
         render::draw_egui_mesh,
     };
@@ -260,7 +262,7 @@ mod tests {
         let mut data = background.to_vec();
         let mut buffer = BufferMutRef::new(&mut data, w, h);
         draw_egui_mesh::<SUBPIX_BITS>(
-            AvailableImpl::Generic(GenericImpl),
+            fearless_simd::Level::baseline(),
             &textures,
             &mut buffer,
             &clip,
