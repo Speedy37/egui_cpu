@@ -707,7 +707,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                         ))?;
                 let age = buffer.age();
                 let buffer_ref = &mut BufferMutRef::new(
-                    bytemuck::cast_slice_mut(&mut buffer),
+                    zerocopy::transmute_mut!(&mut buffer[..]),
                     width.get(),
                     height.get(),
                 );

@@ -167,7 +167,7 @@ fn main() {
                     let mut buffer = app.surface.buffer_mut().unwrap();
                     let age = buffer.age();
                     let buffer_ref = &mut BufferMutRef::new(
-                        bytemuck::cast_slice_mut(&mut buffer),
+                        zerocopy::transmute_mut!(&mut buffer[..]),
                         width,
                         height,
                     );

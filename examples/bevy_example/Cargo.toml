@@ -16,7 +16,7 @@ bevy_egui = { version = "0.38" }
 
 softbuffer = { version = "0.4" }
 image = { version = "0.25", features = ["jpeg", "png"] }
-bytemuck = { version = "1.23" }
+zerocopy = "0.8.63"
 argh = "0.1"
 
 [workspace]

@@ -20,7 +20,7 @@ winit = {version = "0.30", optional = true }
 softbuffer = { version = "0.4", optional = true }
 egui-winit = { version = "0.33", default-features = false, optional = true}
 fearless_simd = { version = "1.1.0", default-features = false, features = ["libm"] }
-bytemuck = { version = "1.23", optional = true }
+zerocopy = "0.8.63"
 
 # Optional dependencies for automated testing:
 egui_kittest = { version = "0.33", optional = true }
@@ -68,7 +68,7 @@ rayon = ["dep:rayon"]
 
 raster_stats = ["std"]
 test_render = ["dep:image", "dep:egui_kittest"]
-winit = ["dep:winit", "softbuffer", "egui-winit", "bytemuck"]
+winit = ["dep:winit", "softbuffer", "egui-winit"]
 
 # Testing:
 # cargo test --features test_render

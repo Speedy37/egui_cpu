@@ -93,7 +93,7 @@ pub struct FrameBuffer<'a> {
 impl<'a> FrameBuffer<'a> {
     pub fn as_mut(&mut self) -> BufferMutRef<'_> {
         BufferMutRef {
-            data: bytemuck::cast_slice_mut(&mut self.buffer[..]),
+            data: zerocopy::transmute_mut!(&mut self.buffer[..]),
             width: self.width,
             height: self.height,
             width_extent: self.width_extent,
@@ -103,7 +103,7 @@ impl<'a> FrameBuffer<'a> {
 
     pub fn as_ref(&self) -> BufferRef<'_> {
         BufferRef {
-            data: bytemuck::cast_slice(&self.buffer[..]),
+            data: zerocopy::transmute_ref!(&self.buffer[..]),
             width: self.width,
             height: self.height,
             width_extent: self.width_extent,
