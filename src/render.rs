@@ -91,14 +91,7 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
             let tex_color = u8x4_to_vec4(&texture.sample_bilinear(simd, vec2(v.uv.x, v.uv.y)));
             let color = vec4_to_u8x4_simd(simd, &(u8x4_to_vec4(&v.color.to_array()) * tex_color));
             let alpha_blend = color[3] != 255;
-            draw_convex_fan::<SUBPIX_BITS>(
-                simd,
-                buffer,
-                clip_bounds,
-                &fan,
-                color,
-                alpha_blend,
-            );
+            draw_convex_fan::<SUBPIX_BITS>(simd, buffer, clip_bounds, &fan, color, alpha_blend);
             i += 3 * fan.tri_count;
             continue;
         }

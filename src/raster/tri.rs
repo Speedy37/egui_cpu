@@ -4,8 +4,8 @@ use fearless_simd::Simd;
 use crate::{
     BufferMutRef,
     color::{
-        egui_blend_u8_simd, egui_blend_u8_slice_one_src_simd, egui_blend_u8_slice_one_src_tinted_fn_simd,
-        unorm_mult4x4_simd, vec4_to_u8x4_simd,
+        egui_blend_u8_simd, egui_blend_u8_slice_one_src_simd,
+        egui_blend_u8_slice_one_src_tinted_fn_simd, unorm_mult4x4_simd, vec4_to_u8x4_simd,
     },
     egui_texture::EguiTexture,
     raster::{bary::SingleStepper, span::SpanStepper},
@@ -85,7 +85,8 @@ fn draw_tri_impl<
             if alpha_blend && !vert_uvs_vary {
                 let dst = buffer.get_mut_span(ss_start, ss_end, ss_y as u32);
                 if vert_col_vary {
-                    egui_blend_u8_slice_one_src_tinted_fn_simd(simd, 
+                    egui_blend_u8_slice_one_src_tinted_fn_simd(
+                        simd,
                         draw.const_tex_color_u8x4,
                         || {
                             let v = vec4_to_u8x4_simd(simd, &vert_col_stepper.attr);

@@ -142,7 +142,9 @@ pub fn draw_convex_fan<const SUBPIX_BITS: i32>(
 ) {
     // Not inlined in its caller: without this, it is compiled without the target features of `simd`, and its
     // fearless_simd operations become function calls
-    simd.vectorize(|| draw_convex_fan_impl::<SUBPIX_BITS>(simd, buffer, clip_bounds, fan, color, alpha_blend))
+    simd.vectorize(|| {
+        draw_convex_fan_impl::<SUBPIX_BITS>(simd, buffer, clip_bounds, fan, color, alpha_blend)
+    })
 }
 
 #[inline]
@@ -236,11 +238,7 @@ mod tests {
     use egui::{Color32, Mesh, Pos2, Rect, TextureId, TextureOptions, ahash::HashMap, pos2, vec2};
 
     use super::*;
-    use crate::{
-        ColorFieldOrder,
-        egui_texture::EguiTexture,
-        render::draw_egui_mesh,
-    };
+    use crate::{ColorFieldOrder, egui_texture::EguiTexture, render::draw_egui_mesh};
 
     struct Rng(u32);
     impl Rng {
