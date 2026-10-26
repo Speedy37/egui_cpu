@@ -2,7 +2,7 @@
 
 use crate::{
     BufferMutRef, EguiTexture,
-    color::{u8x4_to_vec4, vec4_to_u8x4_simd},
+    color::{u8x4_to_vec4, unorm_mult4x4_simd},
     math::{
         i64vec2::{I64Vec2, i64vec2},
         vec4::Vec4,
@@ -88,8 +88,8 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
         {
             // Same color as the triangle path computes for a constant color and uv
             let v = vertices[indices[i] as usize];
-            let tex_color = u8x4_to_vec4(&texture.sample_bilinear(simd, vec2(v.uv.x, v.uv.y)));
-            let color = vec4_to_u8x4_simd(simd, &(u8x4_to_vec4(&v.color.to_array()) * tex_color));
+            let tex_color = texture.sample_bilinear(simd, vec2(v.uv.x, v.uv.y));
+            let color = unorm_mult4x4_simd(simd, v.color.to_array(), tex_color);
             let alpha_blend = color[3] != 255;
             draw_convex_fan::<SUBPIX_BITS>(simd, buffer, clip_bounds, &fan, color, alpha_blend);
             i += 3 * fan.tri_count;
@@ -157,17 +157,16 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
 
         if !vert_uvs_vary {
             draw.const_tex_color_u8x4 = texture.sample_bilinear(simd, draw.uv[0]);
-            draw.const_tex_color = u8x4_to_vec4(&draw.const_tex_color_u8x4);
         }
 
         if !vert_col_vary {
-            draw.const_vert_color = draw.colors[0];
             draw.const_vert_color_u8x4 = color0_u8x4;
         }
 
         if !vert_uvs_vary && !vert_col_vary {
-            let const_tri_color = draw.const_vert_color * draw.const_tex_color;
-            draw.const_tri_color_u8x4 = vec4_to_u8x4_simd(simd, &const_tri_color);
+            // the same bytes as the float product of the colors over 255, rounded: checked for all the 65536 pairs
+            draw.const_tri_color_u8x4 =
+                unorm_mult4x4_simd(simd, draw.const_vert_color_u8x4, draw.const_tex_color_u8x4);
             if draw.const_tri_color_u8x4[3] == 255 {
                 alpha_blend = false;
             }
@@ -271,9 +270,7 @@ pub struct DrawInfo {
     pub uv: [Vec2; 3],
     pub tri_min: Vec2,
     pub tri_max: Vec2,
-    pub const_tex_color: Vec4,
     pub const_tex_color_u8x4: [u8; 4],
-    pub const_vert_color: Vec4,
     pub const_vert_color_u8x4: [u8; 4],
     pub const_tri_color_u8x4: [u8; 4],
 }
@@ -294,9 +291,7 @@ impl DrawInfo {
             uv,
             tri_min,
             tri_max,
-            const_tex_color: Vec4::ONE,
             const_tex_color_u8x4: [255; 4],
-            const_vert_color: Vec4::ONE,
             const_vert_color_u8x4: [255; 4],
             const_tri_color_u8x4: [255; 4],
         }
