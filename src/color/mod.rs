@@ -109,62 +109,63 @@
 //!
 //! ## Assembly, latency and throughput
 //!
-//! Both tricks for one register of bytes, constants hoisted out of the loop. Latency is the
+//! Both `/ 255` variants for one register of bytes, constants hoisted out of the loop. Latency is the
 //! critical path in cycles. Throughput is in pixels per cycle (higher is better), when
 //! independent blocks overlap as in the pixel loops. These numbers come from llvm-mca 21
 //! scheduling models, simulated without a dependency between blocks, not measured on hardware.
 //!
-//! x86 with the trick: 2 unpacks to u16 per operand (`pmovzxbw` + `punpckhbw` for SSE, in-lane
-//! `punpcklbw` + `punpckhbw` for AVX2 and AVX-512), `2 × pmullw` and `2 × paddw 0x80`. Then shift +
-//! add + shift is `2 × psrlw 8`, `2 × paddw`, `2 × psrlw 8`, `packuswb`, and `pmulhuw` is
-//! `2 × pmulhuw 0x0101`, `packuswb`.
+//! x86, full register (the u16 math covers all the bytes of a register): 2 unpacks to u16 per
+//! operand (`pmovzxbw` + `punpckhbw` for SSE, in-lane `punpcklbw` + `punpckhbw` for AVX2 and
+//! AVX-512), `2 × pmullw` and `2 × paddw 0x80`. Then shift + add + shift is `2 × psrlw 8`,
+//! `2 × paddw`, `2 × psrlw 8`, `packuswb`, and `pmulhuw` is `2 × pmulhuw 0x0101`, `packuswb`.
 //!
-//! Without the trick, as in the glob post: half a register of bytes widened with one `pmovzxbw`
-//! per operand, the same math once, then the narrow: `packuswb` with itself for SSE,
-//! `vextracti128` + `packuswb` for AVX2, `vpmovwb` for AVX-512.
+//! x86, half register (the u16 math covers half of them), as in the lgfae post: half a register of
+//! bytes widened with one `pmovzxbw` per operand, the same math once, then the narrow: `packuswb`
+//! with itself for SSE, `vextracti128` + `packuswb` for AVX2, `vpmovwb` for AVX-512.
 //!
 //! SSE and AVX2 on 2020 CPUs:
 //!
-//! | x86 `unorm_mult`          | trick   | pixels | instructions | latency Zen 3 | latency Ice Lake | throughput Zen 3 | throughput Ice Lake |
-//! |---------------------------|---------|--------|--------------|---------------|------------------|------------------|---------------------|
-//! | SSE shift + add + shift   | with    | 4      | 15           | 9             | 13               | 0.84             | 0.80                |
-//! | SSE shift + add + shift   | without | 2      | 8            | 9             | 13               | 0.80             | 0.73                |
-//! | SSE `pmulhuw`             | with    | 4      | 11           | 9             | 15               | 1.33             | 1.09                |
-//! | SSE `pmulhuw`             | without | 2      | 6            | 9             | 15               | 1.20             | 0.99                |
-//! | AVX2 shift + add + shift  | with    | 8      | 15           | 9             | 13               | 1.68             | 1.56                |
-//! | AVX2 shift + add + shift  | without | 4      | 9            | 16            | 18               | 0.89             | 1.00                |
-//! | AVX2 `pmulhuw`            | with    | 8      | 11           | 9             | 15               | 2.75             | 2.18                |
-//! | AVX2 `pmulhuw`            | without | 4      | 7            | 16            | 20               | 1.12             | 1.00                |
+//! | x86 `unorm_mult`          | register | pixels | instructions | latency Zen 3 | latency Ice Lake | throughput Zen 3 | throughput Ice Lake |
+//! |---------------------------|----------|--------|--------------|---------------|------------------|------------------|---------------------|
+//! | SSE shift + add + shift   | full     | 4      | 15           | 9             | 13               | 0.84             | 0.80                |
+//! | SSE shift + add + shift   | half     | 2      | 8            | 9             | 13               | 0.80             | 0.73                |
+//! | SSE `pmulhuw`             | full     | 4      | 11           | 9             | 15               | 1.33             | 1.09                |
+//! | SSE `pmulhuw`             | half     | 2      | 6            | 9             | 15               | 1.20             | 0.99                |
+//! | AVX2 shift + add + shift  | full     | 8      | 15           | 9             | 13               | 1.68             | 1.56                |
+//! | AVX2 shift + add + shift  | half     | 4      | 9            | 16            | 18               | 0.89             | 1.00                |
+//! | AVX2 `pmulhuw`            | full     | 8      | 11           | 9             | 15               | 2.75             | 2.18                |
+//! | AVX2 `pmulhuw`            | half     | 4      | 7            | 16            | 20               | 1.12             | 1.00                |
 //!
 //! AVX-512 on 2024 CPUs, Zen 5 and the Granite Rapids Xeons. LLVM 21 has no model for either: it
 //! uses the Zen 4 model for Zen 5 and the Sapphire Rapids one for Granite Rapids:
 //!
-//! | x86 `unorm_mult`            | trick   | pixels | instructions | latency Zen 5 | latency Granite Rapids | throughput Zen 5 | throughput Granite Rapids |
-//! |-----------------------------|---------|--------|--------------|---------------|------------------------|------------------|---------------------------|
-//! | AVX-512 shift + add + shift | with    | 16     | 15           | 10            | 13                     | 2.13             | 2.12                      |
-//! | AVX-512 shift + add + shift | without | 8      | 8            | 16            | 16                     | 2.14             | 1.69                      |
-//! | AVX-512 `pmulhuw`           | with    | 16     | 11           | 10            | 15                     | 2.85             | 2.90                      |
-//! | AVX-512 `pmulhuw`           | without | 8      | 6            | 16            | 18                     | 2.49             | 1.80                      |
+//! | x86 `unorm_mult`            | register | pixels | instructions | latency Zen 5 | latency Granite Rapids | throughput Zen 5 | throughput Granite Rapids |
+//! |-----------------------------|----------|--------|--------------|---------------|------------------------|------------------|---------------------------|
+//! | AVX-512 shift + add + shift | full     | 16     | 15           | 10            | 13                     | 2.13             | 2.12                      |
+//! | AVX-512 shift + add + shift | half     | 8      | 8            | 16            | 16                     | 2.14             | 1.69                      |
+//! | AVX-512 `pmulhuw`           | full     | 16     | 11           | 10            | 15                     | 2.85             | 2.90                      |
+//! | AVX-512 `pmulhuw`           | half     | 8      | 6            | 16            | 18                     | 2.49             | 1.80                      |
 //!
-//! The whole egui blend, `src + dst * (255 - src.a) / 255` with `pmulhuw`. With the trick, the alpha
-//! shuffle (`pshufb`), the not (`pxor`) and the saturating add (`paddusb`) run on the full register
-//! of bytes. Without it, they run on the widened u16, with a `paddw` before the narrow:
+//! The whole egui blend, `src + dst * (255 - src.a) / 255` with `pmulhuw`. With a full register, the
+//! alpha shuffle (`pshufb`), the not (`pxor`) and the saturating add (`paddusb`) run on all the bytes
+//! of the register. With a half register, they run on the widened u16, with a `paddw` before the
+//! narrow:
 //!
-//! | x86 blend | trick   | pixels | instructions | latency Zen 3 / Zen 5 | latency Ice Lake / Granite Rapids | throughput Zen 3 / Zen 5 | throughput Ice Lake / Granite Rapids |
-//! |-----------|---------|--------|--------------|-----------------------|-----------------------------------|--------------------------|--------------------------------------|
-//! | SSE       | with    | 4      | 14           | 12                    | 18                                | 1.09                     | 0.84                                 |
-//! | SSE       | without | 2      | 9            | 12                    | 18                                | 0.87                     | 0.66                                 |
-//! | AVX2      | with    | 8      | 14           | 12                    | 18                                | 2.12                     | 1.60                                 |
-//! | AVX2      | without | 4      | 10           | 19                    | 23                                | 0.89                     | 0.89                                 |
-//! | AVX-512   | with    | 16     | 14           | 14                    | 18                                | 2.28                     | 2.10                                 |
-//! | AVX-512   | without | 8      | 9            | 20                    | 21                                | 1.75                     | 1.45                                 |
+//! | x86 blend | register | pixels | instructions | latency Zen 3 / Zen 5 | latency Ice Lake / Granite Rapids | throughput Zen 3 / Zen 5 | throughput Ice Lake / Granite Rapids |
+//! |-----------|----------|--------|--------------|-----------------------|-----------------------------------|--------------------------|--------------------------------------|
+//! | SSE       | full     | 4      | 14           | 12                    | 18                                | 1.09                     | 0.84                                 |
+//! | SSE       | half     | 2      | 9            | 12                    | 18                                | 0.87                     | 0.66                                 |
+//! | AVX2      | full     | 8      | 14           | 12                    | 18                                | 2.12                     | 1.60                                 |
+//! | AVX2      | half     | 4      | 10           | 19                    | 23                                | 0.89                     | 0.89                                 |
+//! | AVX-512   | full     | 16     | 14           | 14                    | 18                                | 2.28                     | 2.10                                 |
+//! | AVX-512   | half     | 8      | 9            | 20                    | 21                                | 1.75                     | 1.45                                 |
 //!
-//! With SSE, the trick gains little on `unorm_mult` alone (1.1×): the u16 math per pixel is the same,
+//! With SSE, the full register gains little on `unorm_mult` alone (1.1×): the u16 math per pixel is the same,
 //! it only shares one `packuswb` between 4 pixels instead of 2. It gains more on the blend (1.25×),
 //! where the byte steps do 4 pixels at once instead of 2. With AVX2 and AVX-512, the widen
 //! (`vpmovzxbw` from a smaller register) and the narrow (`vextracti128`, `vpmovwb`) cross the 128-bit
-//! blocks: they are slower (3 to 5 cycles) and use a single port. So without the trick, AVX2 is barely
-//! faster than SSE, and the trick is 1.8 to 2.5× faster with AVX2, 1.1 to 1.6× with AVX-512.
+//! blocks: they are slower (3 to 5 cycles) and use a single port. So with a half register, AVX2 is barely
+//! faster than SSE, and the full register is 1.8 to 2.5× faster with AVX2, 1.1 to 1.6× with AVX-512.
 //!
 //! `pmulhuw` doesn't shorten the latency: a 3-cycle multiply (5 on Intel) replaces three
 //! 1-cycle operations. It saves 4 µops, which gives 1.3 to 1.6 times the throughput. The Ice Lake
