@@ -112,6 +112,9 @@ pub mod test_render;
 #[cfg(feature = "winit")]
 mod winit;
 
+#[cfg(feature = "research")]
+pub use color::research;
+
 #[cfg(feature = "winit")]
 pub use winit::{
     App, SoftwareBackend, SoftwareBackendAppConfiguration, run_app_with_software_backend,

@@ -1,21 +1,179 @@
+//!
+//!
+//! ## Alpha Blending with No Division Operations
+//!
+//! <https://arxiv.org/pdf/2202.02864> (Jerry R. Van Aken)
+//!
+//! Goal is to do `round(a * b / 255)` the most efficiently possible.
+//!
+//! First let's tackle `x/255`:
+//!
+//! `255` is `256 − 1`, so `1/255 = 1/(256 − 1) = (1/256) · 1/(1 − 1/256)`
+//!
+//! Expanding `1/(1 − r) = 1 + r + r² + …` with `r = 1/256` gives
+//!
+//! `x/255 = (x/256) · (1 + 1/256 + 1/256² + …) = (x + x/256 + x/65536 + …) / 256`
+//!
+//! Keeping only the first two terms:
+//!
+//! `x/255 ≈ (x + x/256) / 256 = (x + (x >> 8)) >> 8`
+//!
+//! Then the `+0x80`:
+//!
+//! 0x80 is 128, which is half of 256. Added before the shifts, it adds `128 * 257 / 65536 ≈ 0.502` to
+//! the result, which turns the final floor into rounding to the nearest integer.
+//!
+//! It also makes the result exact, which the first two terms alone are not: without the `+0x80`,
+//! `(x + (x >> 8)) >> 8` is one below `floor(x / 255)` for 1485 of the 65536 products `a * b`. The
+//! dropped terms and the inner `>> 8` make the result slightly too small, by less than `1/256` each.
+//! The `a * b / 255` values are multiples of `1/255`, so they are never exactly halfway between two
+//! integers, and those small errors never move a value across a rounding boundary. Checking all
+//! 65536 products confirms the result is exact.
+//!
+//! There is another trick that is possible:
+//!
+//! ```math
+//! (x + x/256) / 256
+//! <=> (x * 256 + x) / (256 * 256)
+//! <=> x * 257 / 65536
+//! <=> (x * 0x0101) >> 16
+//! ```
+//!
+//! The final result is:
+//!
+//! ```math
+//! x:u16 = (a:u8 * b:u8):u16 + 0x80
+//! ((x:u16 + (x:u16 >> 8)) >> 8):u8 (shift + add + shift)
+//! ```
+//!
+//! or
+//!
+//! ```math
+//! x:u16 = (a:u8 * b:u8):u16 + 0x80
+//! ((x:u16 * 0x0101):u32 >> 16):u8 (pmulhuw)
+//! ```
+//!
+//! ## How to not have to half the pixels per loop
+//!
+//! There is another trick that <https://www.lgfae.com/posts/alpha-blend-with-simd/> didn't do:
+//!
+//! `a * b` needs 16 bits, so the blog post widens its pixels to u16 with `pmovzxbw` and does all
+//! the math  on u16. A 128-bit register then holds 2 pixels, half of the 4 it could hold as u8.
+//!
+//! Only the multiply is done on u16. The pixels are loaded as a full register of bytes, then:
+//!
+//! - `unpack_within_blocks` widens it in two u16 registers, the low and high 8 bytes of each 128-bit
+//!   block (`punpcklbw` + `punpckhbw` with zero).
+//! - Both halves get `a * b + 0x80` and the `/ 255` (`pmullw`, `paddw`, `pmulhuw`).
+//! - `pack_within_blocks` narrows both halves back in one register of bytes (`packuswb`).
+//!
+//! So each loop iteration does a full register of pixels: 4 with SSE, 8 with AVX2, 16 with AVX-512.
+//! The other steps of the egui blend stay on bytes, on the full register:
+//!
+//! - The alpha of each pixel is copied to its 4 bytes with one byte shuffle (`pshufb`).
+//! - `255 - alpha` is a bitwise not.
+//! - The blend is premultiplied, `src + dst * (255 - src.a) / 255`, so it has only one multiply and
+//!   the add is a saturating byte add (`paddusb`).
+//!
+//! The unpack and the pack both work within each 128-bit block, and the pack undoes the unpack, so
+//! the bytes come back in their original order with no cross-block shuffle. fearless_simd's `widen`
+//! instead splits the whole vector in two halves, which costs cross-block permutes on AVX2 and
+//! AVX-512. NEON gets the same with `umull` + `umull2` to widen and `raddhn` + `raddhn2` to narrow.
+//!
+//! ## Assembly, latency and throughput
+//!
+//! Both tricks for one register of bytes, constants hoisted out of the loop. Latency is the
+//! critical path in cycles. Throughput is in pixels per cycle (higher is better), when
+//! independent blocks overlap as in the pixel loops. These numbers come from llvm-mca 21
+//! scheduling models, simulated without a dependency between blocks, not measured on hardware.
+//!
+//! x86 with the trick: 2 unpacks to u16 per operand (`pmovzxbw` + `punpckhbw` for SSE, in-lane
+//! `punpcklbw` + `punpckhbw` for AVX2 and AVX-512), `2 × pmullw` and `2 × paddw 0x80`. Then shift +
+//! add + shift is `2 × psrlw 8`, `2 × paddw`, `2 × psrlw 8`, `packuswb`, and `pmulhuw` is
+//! `2 × pmulhuw 0x0101`, `packuswb`.
+//!
+//! Without the trick, as in the lgfae post: half a register of bytes widened with one `pmovzxbw`
+//! per operand, the same math once, then the narrow: `packuswb` with itself for SSE,
+//! `vextracti128` + `packuswb` for AVX2, `vpmovwb` for AVX-512.
+//!
+//! SSE and AVX2 on 2020 CPUs:
+//!
+//! | x86 `unorm_mult`          | trick   | pixels | instructions | latency Zen 3 | latency Ice Lake | throughput Zen 3 | throughput Ice Lake |
+//! |---------------------------|---------|--------|--------------|---------------|------------------|------------------|---------------------|
+//! | SSE shift + add + shift   | with    | 4      | 15           | 9             | 13               | 0.84             | 0.80                |
+//! | SSE shift + add + shift   | without | 2      | 8            | 9             | 13               | 0.80             | 0.73                |
+//! | SSE `pmulhuw`             | with    | 4      | 11           | 9             | 15               | 1.33             | 1.09                |
+//! | SSE `pmulhuw`             | without | 2      | 6            | 9             | 15               | 1.20             | 0.99                |
+//! | AVX2 shift + add + shift  | with    | 8      | 15           | 9             | 13               | 1.68             | 1.56                |
+//! | AVX2 shift + add + shift  | without | 4      | 9            | 16            | 18               | 0.89             | 1.00                |
+//! | AVX2 `pmulhuw`            | with    | 8      | 11           | 9             | 15               | 2.75             | 2.18                |
+//! | AVX2 `pmulhuw`            | without | 4      | 7            | 16            | 20               | 1.12             | 1.00                |
+//!
+//! AVX-512 on 2024 CPUs, Zen 5 and the Granite Rapids Xeons. LLVM 21 has no model for either: it
+//! uses the Zen 4 model for Zen 5 and the Sapphire Rapids one for Granite Rapids:
+//!
+//! | x86 `unorm_mult`            | trick   | pixels | instructions | latency Zen 5 | latency Granite Rapids | throughput Zen 5 | throughput Granite Rapids |
+//! |-----------------------------|---------|--------|--------------|---------------|------------------------|------------------|---------------------------|
+//! | AVX-512 shift + add + shift | with    | 16     | 15           | 10            | 13                     | 2.13             | 2.12                      |
+//! | AVX-512 shift + add + shift | without | 8      | 8            | 16            | 16                     | 2.14             | 1.69                      |
+//! | AVX-512 `pmulhuw`           | with    | 16     | 11           | 10            | 15                     | 2.85             | 2.90                      |
+//! | AVX-512 `pmulhuw`           | without | 8      | 6            | 16            | 18                     | 2.49             | 1.80                      |
+//!
+//! The whole egui blend, `src + dst * (255 - src.a) / 255` with `pmulhuw`. With the trick, the alpha
+//! shuffle (`pshufb`), the not (`pxor`) and the saturating add (`paddusb`) run on the full register
+//! of bytes. Without it, they run on the widened u16, with a `paddw` before the narrow:
+//!
+//! | x86 blend | trick   | pixels | instructions | latency Zen 3 / Zen 5 | latency Ice Lake / Granite Rapids | throughput Zen 3 / Zen 5 | throughput Ice Lake / Granite Rapids |
+//! |-----------|---------|--------|--------------|-----------------------|-----------------------------------|--------------------------|--------------------------------------|
+//! | SSE       | with    | 4      | 14           | 12                    | 18                                | 1.09                     | 0.84                                 |
+//! | SSE       | without | 2      | 9            | 12                    | 18                                | 0.87                     | 0.66                                 |
+//! | AVX2      | with    | 8      | 14           | 12                    | 18                                | 2.12                     | 1.60                                 |
+//! | AVX2      | without | 4      | 10           | 19                    | 23                                | 0.89                     | 0.89                                 |
+//! | AVX-512   | with    | 16     | 14           | 14                    | 18                                | 2.28                     | 2.10                                 |
+//! | AVX-512   | without | 8      | 9            | 20                    | 21                                | 1.75                     | 1.45                                 |
+//!
+//! With SSE, the trick gains little on `unorm_mult` alone (1.1×): the u16 math per pixel is the same,
+//! it only shares one `packuswb` between 4 pixels instead of 2. It gains more on the blend (1.25×),
+//! where the byte steps do 4 pixels at once instead of 2. With AVX2 and AVX-512, the widen
+//! (`vpmovzxbw` from a smaller register) and the narrow (`vextracti128`, `vpmovwb`) cross the 128-bit
+//! blocks: they are slower (3 to 5 cycles) and use a single port. So without the trick, AVX2 is barely
+//! faster than SSE, and the trick is 1.8 to 2.5× faster with AVX2, 1.1 to 1.6× with AVX-512.
+//!
+//! `pmulhuw` doesn't shorten the latency: a 3-cycle multiply (5 on Intel) replaces three
+//! 1-cycle operations. It saves 4 µops, which gives 1.3 to 1.6 times the throughput. The Ice Lake
+//! and Sapphire Rapids models give `packuswb` a 3-cycle latency, though 1 is usually measured for
+//! xmm. The Zen 4 model splits 512-bit operations in two 256-bit halves, so AVX-512 gains less than
+//! 2× over AVX2. Zen 5 has full 512-bit units, so its real AVX-512 throughput should be higher than
+//! these numbers. Granite Rapids runs 512-bit operations on ports 0 and 5 only.
+//!
+//! NEON has no unsigned 16-bit multiply-high, so the `pmulhuw` trick needs 4 widening
+//! `umull` to u32, and `mov` + `uzp` to keep the high halves. Instead, `urshr` (`(x + 0x80) >> 8`)
+//! and `raddhn` (`(x + r + 0x80) >> 8` narrowed to u8) do the shift + add + shift, with the
+//! second `+0x80` and the narrowing folded in:
+//!
+//! | NEON                  | sequence                                                                  | instructions | latency N1 | latency A55 | latency M1 | throughput N1 | throughput A55 | throughput M1 |
+//! |-----------------------|---------------------------------------------------------------------------|--------------|------------|-------------|------------|---------------|----------------|---------------|
+//! | `urshr` + `raddhn`    | `umull`, `umull2`, `2 × urshr 8`, `raddhn`, `raddhn2`                     | 6            | 10         | 11          | 11         | 1.32          | 0.67           | 2.0           |
+//! | emulated `pmulhuw`    | `2 × movi 0x80`, `umlal`, `umlal2`, `4 × umull`, `2 × mov`, `2 × uzp2`, `uzp1` | 13      | 14         | 20          | 14         | 0.61          | 0.33           | 0.92          |
+//!
+//! The Cortex-A55 is in-order: its throughput is the port limit, reached only when the compiler
+//! interleaves independent blocks. The llvm-mca Apple M1 model is approximate.
+//!
+//! So x86 uses `pmulhuw` and NEON uses `urshr` + `raddhn`.
+
 use crate::math::vec4::{Vec4, vec4};
 use fearless_simd::{
     Bytes, Simd, SimdBase, SimdFloat, SimdFrom, SimdInto, f32x4, i32x4, u8x16, u8x32, u8x64, u16x8,
     u16x16, u16x32, u32x4,
 };
 
-/// Rounded 0..1 floats to 0..255 bytes. Hot in gradients (once per pixel), where the 4 saturating `as u8` casts of
-/// the scalar version are the main cost.
+/// Rounded 0..1 floats to 0..255 bytes. NaN gives 0, like `NaN as u8`.
 #[inline(always)]
 pub fn vec4_to_u8x4_simd<S: Simd>(simd: S, v: &Vec4) -> [u8; 4] {
     vec4_255_to_u8x4_simd(simd, &(*v * 255.0))
 }
 
-/// Rounded 0..255 floats to bytes, like `reference::vec4_255_to_u8x4`. NaN gives 0, like `NaN as u8`.
-///
-/// Compiles to one vector load, `maxps`, `minps`, `addps`, `cvttps2dq`, `pshufb` on SSE4.2 and `ldr q`, `fmax`,
-/// `fmin`, `fadd`, `fcvtzs`, `xtn`, `uzp1` on NEON, shorter than the hand-written intrinsics, which build the vector
-/// lane by lane. Check the asm again if this is changed.
+/// Rounded 0..255 floats to 0..255 bytes. NaN gives 0, like `NaN as u8`.
 #[inline(always)]
 pub fn vec4_255_to_u8x4_simd<S: Simd>(simd: S, v: &Vec4) -> [u8; 4] {
     let v: f32x4<S> = <[f32; 4]>::from(v).simd_into(simd);
@@ -50,7 +208,7 @@ pub fn unorm_mult4x4_simd<S: Simd>(simd: S, a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
 /// Draws `src` over `dst`, with `src` in premultiplied alpha, like `reference::egui_blend_u8`:
 /// `src + dst * (255 - src.a) / 255` per channel, rounded and clamped to 255.
 ///
-/// See <https://www.lgfae.com/posts/2025-09-01-AlphaBlendWithSIMD.html> for the SIMD approach.
+/// See <https://www.lgfae.com/posts/alpha-blend-with-simd/> for the SIMD approach.
 ///
 /// [`unorm_mult_u8x16`] on the low 4 bytes, LLVM drops the work on the others: 2 instructions shorter than the
 /// hand-written intrinsics on SSE4.2 and AVX2, as many on NEON. Check the asm again if this is changed, the loads were
@@ -257,20 +415,31 @@ fn pack_within_blocks_u16x32<S: Simd>(simd: S, lo: u16x32<S>, hi: u16x32<S>) -> 
     )
 }
 
-/// NEON instructions LLVM doesn't find from the portable code: the rounded `/ 255` and narrow of `x = a * b` in one
-/// vraddhn of `x` and `vrshr(x, 8)`, as `(x + ((x + 0x80) >> 8) + 0x80) >> 8` is `((y >> 8) + y) >> 8` of
-/// `y = x + 0x80`.
+/// NEON instructions LLVM doesn't find from the portable code
 #[cfg(target_arch = "aarch64")]
 mod neon_kernels {
     use core::arch::aarch64::*;
 
     fearless_simd::kernel!(
+        /// `a * b / 255` rounded, for each byte: 2 widening multiplies, then 2 shifts and 2 narrowing adds.
+        ///
+        /// With `x = a * b`, `vrshr(x, 8)` is `(x + 0x80) >> 8` and `vraddhn(x, r)` is `(x + r + 0x80) >> 8`
+        /// narrowed to u8, so together `(x + ((x + 0x80) >> 8) + 0x80) >> 8`. That is the portable
+        /// `((y >> 8) + y) >> 8` with `y = x + 0x80`, the exact rounded `/ 255` for `x <= 255 * 255`.
+        /// No u16 overflow: at most `255 * 255 + 254 + 0x80`.
         #[inline]
         pub(super) fn unorm_mult_u8x16(neon: Neon, a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+            // x:u16 = a:u8 * b:u8, bytes 0..8 and 8..16
             let lo = vmull_u8(vget_low_u8(a), vget_low_u8(b));
             let hi = vmull_high_u8(a, b);
-            let res = vraddhn_u16(lo, vrshrq_n_u16::<8>(lo));
-            vraddhn_high_u16(res, hi, vrshrq_n_u16::<8>(hi))
+            // x_shr:u16 = (x:u16 + 0x80) >> 8 (Unsigned rounding shift right)
+            let lo_shr = vrshrq_n_u16::<8>(lo);
+            let hi_shr = vrshrq_n_u16::<8>(hi);
+            // res_low:u8 = (x:u16 + x_shr:u16 + 0x80) >> 8 (Rounding Add returning High Narrow)
+            // res_low:u8 || (x:u16 + x_shr:u16 + 0x80) >> 8 (Rounding Add returning High Narrow (high half))
+            // The low half fills bytes 0..8 of the result and _high appends bytes 8..16
+            let res_lo = vraddhn_u16(lo, lo_shr);
+            vraddhn_high_u16(res_lo, hi, hi_shr)
         }
     );
 }
@@ -608,6 +777,9 @@ pub fn egui_blend_u8_slice_one_src_simd<S: Simd>(simd: S, src: [u8; 4], dst: &mu
 }
 
 /// The scalar versions of the `_simd` functions, what they are tested against.
+#[cfg(any(test, feature = "research"))]
+pub mod research;
+
 #[cfg(test)]
 mod reference {
     use super::Vec4;
@@ -676,7 +848,7 @@ mod reference {
         }
     }
 
-    // https://www.lgfae.com/posts/2025-09-01-AlphaBlendWithSIMD.html
+    // https://www.lgfae.com/posts/alpha-blend-with-simd/
     /// blend fn is (ONE, ONE_MINUS_SRC_ALPHA)
     #[inline(always)]
     pub(crate) fn egui_blend_u8(src: [u8; 4], mut dst: [u8; 4]) -> [u8; 4] {
