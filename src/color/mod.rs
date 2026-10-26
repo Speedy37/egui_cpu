@@ -264,6 +264,7 @@ pub fn egui_blend_u8_simd<S: Simd>(simd: S, src: [u8; 4], dst: [u8; 4]) -> [u8; 
 
 /// x86 instructions the portable fearless_simd API doesn't give: `pmulhuw`, and the byte unpacks and packs that stay
 /// in 128-bit lanes on AVX2 and AVX-512 (fearless_simd's widen and narrow cross them, with vextracti128 and vpermq).
+/// The 128-bit packuswb too: fearless_simd's `saturating_narrow_u16x8` clamps first, with 2 vpmovuswb on AVX-512.
 #[cfg(target_arch = "x86_64")]
 mod x86_kernels {
     use core::arch::x86_64::*;
@@ -272,6 +273,13 @@ mod x86_kernels {
         #[inline]
         pub(super) fn mulhi_epu16_sse2(sse2: Sse2, a: __m128i, b: __m128i) -> __m128i {
             _mm_mulhi_epu16(a, b)
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn packus_epi16_sse2(sse2: Sse2, lo: __m128i, hi: __m128i) -> __m128i {
+            _mm_packus_epi16(lo, hi)
         }
     );
 
@@ -408,9 +416,15 @@ fn unpack_within_blocks_u8x64<S: Simd>(simd: S, x: u8x64<S>) -> (u16x32<S>, u16x
     )
 }
 
-/// Saturating packs `lo` and `hi`, made by [`unpack_within_blocks_u8x16`], back to bytes.
+/// Saturating packs `lo` and `hi`, made by [`unpack_within_blocks_u8x16`], back to bytes. On x86, the lanes must be at
+/// most `i16::MAX`, as packuswb saturates them as i16: one packuswb, where fearless_simd's `saturating_narrow` clamps
+/// them first, and uses 2 vpmovuswb on AVX-512.
 #[inline(always)]
 fn pack_within_blocks_u16x8<S: Simd>(simd: S, lo: u16x8<S>, hi: u16x8<S>) -> u8x16<S> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(sse2) = simd.level().as_sse2() {
+        return x86_kernels::packus_epi16_sse2(sse2, lo.into(), hi.into()).simd_into(simd);
+    }
     simd.saturating_narrow_u16x8(lo, hi)
 }
 
