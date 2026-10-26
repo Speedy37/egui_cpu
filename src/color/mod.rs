@@ -336,50 +336,68 @@ mod x86_kernels {
     );
 }
 
+/// The end of the 256 and 512-bit helpers, after their x86 kernel: they only run in the `LEN >= 8` and `LEN >= 16`
+/// loops, on the Avx2 and Avx512 levels, which always take the kernel. A call LLVM can't prove dead fails the link,
+/// instead of compiling a generic version that never runs. Panics instead without optimizations, which keep dead code.
+///
+/// Takes the helper's arguments, unused without the x86 kernel.
+macro_rules! unreachable_fallback {
+    ($($arg:expr),*) => {{
+        let _ = ($($arg,)*);
+        #[cfg(not(debug_assertions))]
+        {
+            #[expect(unsafe_code, reason = "the link error is the point")]
+            unsafe extern "C" {
+                /// Doesn't exist: a call left after the optimizations can't link
+                fn egui_software_backend_wide_simd_fallback_reached() -> !;
+            }
+            // SAFETY: never runs, LLVM removes the call or the link fails
+            #[expect(unsafe_code, reason = "the link error is the point")]
+            unsafe {
+                egui_software_backend_wide_simd_fallback_reached()
+            }
+        }
+        #[cfg(debug_assertions)]
+        unreachable!(
+            "the generic fallback of a 256 or 512-bit SIMD helper, that only runs with its x86 kernel"
+        )
+    }};
+}
+
 /// `((x >> 8) + x) >> 8`, the rounded `/ 255` of `x = a * b + 0x80`. One pmulhuw on x86: `(x * 0x0101) >> 16` is the
 /// same for every `x <= 255 * 255 + 0x80`.
 #[inline(always)]
-#[cfg_attr(
-    not(target_arch = "x86_64"),
-    expect(unused_variables, reason = "x86 only kernel")
-)]
 fn div255_u16x8<S: Simd>(simd: S, x: u16x8<S>) -> u16x8<S> {
     #[cfg(target_arch = "x86_64")]
     if let Some(sse2) = simd.level().as_sse2() {
         let e = simd.splat_u16x8(0x0101).into();
         return x86_kernels::mulhi_epu16_sse2(sse2, x.into(), e).simd_into(simd);
     }
+    // used by the x86 kernel only
+    let _ = simd;
     (x + (x >> 8)) >> 8
 }
 
 /// [`div255_u16x8`] for 16 lanes.
 #[inline(always)]
-#[cfg_attr(
-    not(target_arch = "x86_64"),
-    expect(unused_variables, reason = "x86 only kernel")
-)]
 fn div255_u16x16<S: Simd>(simd: S, x: u16x16<S>) -> u16x16<S> {
     #[cfg(target_arch = "x86_64")]
     if let Some(avx2) = simd.level().as_avx2() {
         let e = simd.splat_u16x16(0x0101).into();
         return x86_kernels::mulhi_epu16_avx2(avx2, x.into(), e).simd_into(simd);
     }
-    (x + (x >> 8)) >> 8
+    unreachable_fallback!(simd, x)
 }
 
 /// [`div255_u16x8`] for 32 lanes.
 #[inline(always)]
-#[cfg_attr(
-    not(target_arch = "x86_64"),
-    expect(unused_variables, reason = "x86 only kernel")
-)]
 fn div255_u16x32<S: Simd>(simd: S, x: u16x32<S>) -> u16x32<S> {
     #[cfg(target_arch = "x86_64")]
     if let Some(avx512) = simd.level().as_avx512() {
         let e = simd.splat_u16x32(0x0101).into();
         return x86_kernels::mulhi_epu16_avx512(avx512, x.into(), e).simd_into(simd);
     }
-    (x + (x >> 8)) >> 8
+    unreachable_fallback!(simd, x)
 }
 
 /// The bytes of each 128-bit block widened to u16, as (low 8 bytes, high 8 bytes) of each block.
@@ -398,13 +416,7 @@ fn unpack_within_blocks_u8x32<S: Simd>(simd: S, x: u8x32<S>) -> (u16x16<S>, u16x
         let (lo, hi) = x86_kernels::unpack_epi8_avx2(avx2, x.into());
         return (lo.simd_into(simd), hi.simd_into(simd));
     }
-    let (a, b) = simd.split_u8x32(x);
-    let (a_lo, a_hi) = unpack_within_blocks_u8x16(simd, a);
-    let (b_lo, b_hi) = unpack_within_blocks_u8x16(simd, b);
-    (
-        simd.combine_u16x8(a_lo, b_lo),
-        simd.combine_u16x8(a_hi, b_hi),
-    )
+    unreachable_fallback!(simd, x)
 }
 
 /// [`unpack_within_blocks_u8x16`] for 4 blocks.
@@ -415,13 +427,7 @@ fn unpack_within_blocks_u8x64<S: Simd>(simd: S, x: u8x64<S>) -> (u16x32<S>, u16x
         let (lo, hi) = x86_kernels::unpack_epi8_avx512(avx512, x.into());
         return (lo.simd_into(simd), hi.simd_into(simd));
     }
-    let (a, b) = simd.split_u8x64(x);
-    let (a_lo, a_hi) = unpack_within_blocks_u8x32(simd, a);
-    let (b_lo, b_hi) = unpack_within_blocks_u8x32(simd, b);
-    (
-        simd.combine_u16x16(a_lo, b_lo),
-        simd.combine_u16x16(a_hi, b_hi),
-    )
+    unreachable_fallback!(simd, x)
 }
 
 /// Saturating packs `lo` and `hi`, made by [`unpack_within_blocks_u8x16`], back to bytes. On x86, the lanes must be at
@@ -443,12 +449,7 @@ fn pack_within_blocks_u16x16<S: Simd>(simd: S, lo: u16x16<S>, hi: u16x16<S>) -> 
     if let Some(avx2) = simd.level().as_avx2() {
         return x86_kernels::packus_epi16_avx2(avx2, lo.into(), hi.into()).simd_into(simd);
     }
-    let (lo_a, lo_b) = simd.split_u16x16(lo);
-    let (hi_a, hi_b) = simd.split_u16x16(hi);
-    simd.combine_u8x16(
-        pack_within_blocks_u16x8(simd, lo_a, hi_a),
-        pack_within_blocks_u16x8(simd, lo_b, hi_b),
-    )
+    unreachable_fallback!(simd, lo, hi)
 }
 
 /// [`pack_within_blocks_u16x8`] for 4 blocks.
@@ -458,12 +459,7 @@ fn pack_within_blocks_u16x32<S: Simd>(simd: S, lo: u16x32<S>, hi: u16x32<S>) -> 
     if let Some(avx512) = simd.level().as_avx512() {
         return x86_kernels::packus_epi16_avx512(avx512, lo.into(), hi.into()).simd_into(simd);
     }
-    let (lo_a, lo_b) = simd.split_u16x32(lo);
-    let (hi_a, hi_b) = simd.split_u16x32(hi);
-    simd.combine_u8x32(
-        pack_within_blocks_u16x16(simd, lo_a, hi_a),
-        pack_within_blocks_u16x16(simd, lo_b, hi_b),
-    )
+    unreachable_fallback!(simd, lo, hi)
 }
 
 /// NEON instructions LLVM doesn't find from the portable code
