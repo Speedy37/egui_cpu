@@ -192,8 +192,8 @@
 use crate::math::vec4::{Vec4, vec4};
 use crate::raster::bary::AttributeStepper;
 use fearless_simd::{
-    Bytes, Simd, SimdBase, SimdFloat, SimdFrom, SimdInto, f32x4, i32x4, u8x16, u8x32, u8x64, u16x8,
-    u16x16, u16x32, u32x4,
+    Bytes, Simd, SimdBase, SimdFloat, SimdFrom, SimdInt, SimdInto, f32x4, i32x4, u8x16, u8x32,
+    u8x64, u16x8, u16x16, u16x32, u32x4,
 };
 
 /// Rounded 0..1 floats to 0..255 bytes. NaN gives 0, like `NaN as u8`.
@@ -526,22 +526,13 @@ fn unorm_mult_u8x64<S: Simd>(simd: S, a: u8x64<S>, b: u8x64<S>) -> u8x64<S> {
     pack_within_blocks_u16x32(simd, lo, hi)
 }
 
-/// [`egui_blend_u8_simd`] on a whole vector of pixels, `$alpha_compl` being `255 - src.a` in each byte of each pixel.
-/// `$unorm_mult` is the [`unorm_mult_u8x16`] for the width of the vectors.
-macro_rules! egui_blend_pixels {
-    ($simd:ident, $src:expr, $dst:expr, $alpha_compl:expr, $unorm_mult:ident, $saturating_add:ident) => {
-        // dst * alpha_compl / 255, then dst.saturating_add(src)
-        $simd.$saturating_add($unorm_mult($simd, $dst, $alpha_compl), $src)
-    };
-}
-
 /// The [`egui_blend_u8_slice_src_simd`] loop over vectors of `$px` pixels, evaluates to the dst pixels left. `$srcs`
 /// iterates the src pixels by `[[u8; 4]; $px]`, each one is multiplied by `$mul` (an `Option<[u8; 4]>`) before being
 /// drawn. `$splat_u32` is the splat of a `$u8s` seen as u32.
 macro_rules! egui_blend_chunks {
     (
         $simd:ident, $srcs:expr, $mul:expr, $dst:expr, $px:literal, $u8s:ident, $splat_u32:ident, $swizzle:ident,
-        $not:ident, $unorm_mult:ident, $saturating_add:ident
+        $not:ident, $unorm_mult:ident
     ) => {{
         // the alpha of each pixel in its 4 bytes
         let alpha_idx: $u8s<S> = core::array::from_fn(|i| (i % 16) as u8 | 3).simd_into($simd);
@@ -558,14 +549,8 @@ macro_rules! egui_blend_chunks {
             }
             let dst: &mut [u8; $px * 4] = dst.as_flattened_mut().try_into().unwrap();
             let alpha_compl = $simd.$not($simd.$swizzle(src, alpha_idx));
-            let res = egui_blend_pixels!(
-                $simd,
-                src,
-                $u8s::<S>::simd_from($simd, *dst),
-                alpha_compl,
-                $unorm_mult,
-                $saturating_add
-            );
+            // the egui blend: dst * alpha_compl / 255, then dst.saturating_add(src)
+            let res = $unorm_mult($simd, $u8s::<S>::simd_from($simd, *dst), alpha_compl).saturating_add(src);
             res.store_array(dst);
         }
         dst
@@ -699,8 +684,7 @@ fn egui_blend_u8_slice_src_simd<S: Simd>(
             splat_u32x16,
             swizzle_dyn_within_blocks_u8x64,
             not_u8x64,
-            unorm_mult_u8x64,
-            saturating_add_u8x64
+            unorm_mult_u8x64
         )
     } else {
         dst
@@ -719,8 +703,7 @@ fn egui_blend_u8_slice_src_simd<S: Simd>(
             splat_u32x8,
             swizzle_dyn_within_blocks_u8x32,
             not_u8x32,
-            unorm_mult_u8x32,
-            saturating_add_u8x32
+            unorm_mult_u8x32
         )
     } else {
         dst
@@ -736,8 +719,7 @@ fn egui_blend_u8_slice_src_simd<S: Simd>(
         splat_u32x4,
         swizzle_dyn_within_blocks_u8x16,
         not_u8x16,
-        unorm_mult_u8x16,
-        saturating_add_u8x16
+        unorm_mult_u8x16
     );
 
     // dst first, as in egui_blend_chunks!
@@ -755,7 +737,7 @@ fn egui_blend_u8_slice_src_simd<S: Simd>(
 macro_rules! egui_blend_one_src_chunks {
     (
         $simd:ident, $src:expr, $alpha_compl:expr, $dst:expr, $px:literal, $u8s:ident, $simd_eq:ident,
-        $all_true:ident, $unorm_mult:ident, $saturating_add:ident
+        $all_true:ident, $unorm_mult:ident
     ) => {{
         let src: $u8s<S> = $src;
         let (chunks, rest) = $dst.as_chunks_mut::<$px>();
@@ -764,7 +746,7 @@ macro_rules! egui_blend_one_src_chunks {
             // Only need to saturating_add src to dst
             for dst in chunks {
                 let dst: &mut [u8; $px * 4] = dst.as_flattened_mut().try_into().unwrap();
-                let res = $simd.$saturating_add($u8s::<S>::simd_from($simd, *dst), src);
+                let res = $u8s::<S>::simd_from($simd, *dst).saturating_add(src);
                 res.store_array(dst);
             }
         } else {
@@ -778,14 +760,8 @@ macro_rules! egui_blend_one_src_chunks {
                 let dst: &mut [u8; $px * 4] = dst.as_flattened_mut().try_into().unwrap();
                 let dst_v = $u8s::<S>::simd_from($simd, *dst);
                 if !$simd.$all_true($simd.$simd_eq(dst_v, last_dst)) {
-                    last_res = egui_blend_pixels!(
-                        $simd,
-                        src,
-                        dst_v,
-                        alpha_compl,
-                        $unorm_mult,
-                        $saturating_add
-                    );
+                    // the egui blend: dst * alpha_compl / 255, then dst.saturating_add(src)
+                    last_res = $unorm_mult($simd, dst_v, alpha_compl).saturating_add(src);
                     last_dst = dst_v;
                 }
                 last_res.store_array(dst);
@@ -814,8 +790,7 @@ pub fn egui_blend_u8_slice_one_src_simd<S: Simd>(simd: S, src: [u8; 4], dst: &mu
             u8x64,
             simd_eq_u8x64,
             all_true_mask8x64,
-            unorm_mult_u8x64,
-            saturating_add_u8x64
+            unorm_mult_u8x64
         )
     } else {
         dst
@@ -830,8 +805,7 @@ pub fn egui_blend_u8_slice_one_src_simd<S: Simd>(simd: S, src: [u8; 4], dst: &mu
             u8x32,
             simd_eq_u8x32,
             all_true_mask8x32,
-            unorm_mult_u8x32,
-            saturating_add_u8x32
+            unorm_mult_u8x32
         )
     } else {
         dst
@@ -845,8 +819,7 @@ pub fn egui_blend_u8_slice_one_src_simd<S: Simd>(simd: S, src: [u8; 4], dst: &mu
         u8x16,
         simd_eq_u8x16,
         all_true_mask8x16,
-        unorm_mult_u8x16,
-        saturating_add_u8x16
+        unorm_mult_u8x16
     );
 
     for dst in dst {
