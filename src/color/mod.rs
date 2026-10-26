@@ -226,10 +226,15 @@ pub fn vec4_255_to_u8x4_simd<S: Simd>(simd: S, v: &Vec4) -> [u8; 4] {
 /// LLVM seeing through the u64 splat and the zero extension, so check the asm again if this is changed.
 #[inline(always)]
 pub fn unorm_mult4x4_simd<S: Simd>(simd: S, a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
-    // a u64 splat instead of a u32 one: only the low 8 bytes are widened and its high 4 bytes are zero, so LLVM
-    // drops the splat (a u32 splat leaves a pshufd on x86, a [x, 0, 0, 0] array zeroes registers on NEON)
+    // x86: a u64 splat instead of a u32 one: only the low 8 bytes are widened and its high 4 bytes are zero, so LLVM
+    // drops the splat (a u32 splat leaves a pshufd, a [x, 0, 0, 0] array zeroes registers on NEON)
+    #[cfg(not(target_arch = "aarch64"))]
     let load =
         |x: [u8; 4]| -> u8x16<S> { simd.splat_u64x2(u64::from(u32::from_le_bytes(x))).bitcast() };
+    // NEON: a u32 splat, one dup. The u64 one needs zeroed high bytes, which LLVM builds byte by byte (umov + mov
+    // for each one) when `x` comes from a vector, as `vec4_to_u8x4_simd` in the gradients
+    #[cfg(target_arch = "aarch64")]
+    let load = |x: [u8; 4]| -> u8x16<S> { simd.splat_u32x4(u32::from_le_bytes(x)).bitcast() };
     let r: [u8; 16] = unorm_mult_u8x16(simd, load(a), load(b)).into();
     [r[0], r[1], r[2], r[3]]
 }
@@ -251,9 +256,12 @@ pub fn egui_blend_u8_simd<S: Simd>(simd: S, src: [u8; 4], dst: [u8; 4]) -> [u8; 
     // alpha from the array, not the vector: NEON would move it back out of the vector with umov. From the u32
     // (`!src >> 24`) saves 2 more on SSE4.2 but costs one on NEON
     let alpha_compl = simd.splat_u8x16(0xFF ^ src[3]);
-    // [x, 0, 0, 0] for src: a u32 or u64 splat costs a pshufd on SSE4.2 and a vpbroadcast on AVX2, saving one on NEON
-    // only with the u32 splat
+    // [x, 0, 0, 0] for src on x86: a u32 or u64 splat costs a pshufd on SSE4.2 and a vpbroadcast on AVX2. A u32
+    // splat on NEON, one dup instead of zeroing a register and inserting the lane
+    #[cfg(not(target_arch = "aarch64"))]
     let src: u32x4<S> = [u32::from_le_bytes(src), 0, 0, 0].simd_into(simd);
+    #[cfg(target_arch = "aarch64")]
+    let src: u32x4<S> = simd.splat_u32x4(u32::from_le_bytes(src));
 
     // dst * alpha_compl / 255, then dst.saturating_add(src)
     let r: [u8; 16] = simd
