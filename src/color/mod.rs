@@ -68,17 +68,44 @@
 //! - `pack_within_blocks` narrows both halves back in one register of bytes (`packuswb`).
 //!
 //! So each loop iteration does a full register of pixels: 4 with SSE, 8 with AVX2, 16 with AVX-512.
-//! The other steps of the egui blend stay on bytes, on the full register:
+//! The other steps of the egui blend stay on bytes, on the full register.
 //!
-//! - The alpha of each pixel is copied to its 4 bytes with one byte shuffle (`pshufb`).
-//! - `255 - alpha` is a bitwise not.
-//! - The blend is premultiplied, `src + dst * (255 - src.a) / 255`, so it has only one multiply and
-//!   the add is a saturating byte add (`paddusb`).
+//! On AVX2 and AVX-512, a register is made of independent 128-bit blocks. `punpcklbw` and `punpckhbw`
+//! widen the low and the high 8 bytes of *each block*, so the u16 registers hold the pixels out of
+//! order. That doesn't matter for per-element math, as both operands are unpacked the same way.
+//! `packuswb` also works per block and puts its first operand's 8 values before its second's.
 //!
-//! The unpack and the pack both work within each 128-bit block, and the pack undoes the unpack, so
-//! the bytes come back in their original order with no cross-block shuffle. fearless_simd's `widen`
-//! instead splits the whole vector in two halves, which costs cross-block permutes on AVX2 and
-//! AVX-512. NEON gets the same with `umull` + `umull2` to widen and `raddhn` + `raddhn2` to narrow.
+//! For example, in AVX2, with the bytes `a = [A0 … A31]` (blocks `A0 … A15` and `A16 … A31`):
+//!
+//! ```text
+//! unpack_epi8_avx2(a):
+//!   lo = [ A0,0, A1,0, … A7,0  | A16,0, A17,0, … A23,0 ]   (vpunpcklbw: bytes 0..8 of each block)
+//!   hi = [ A8,0, A9,0, … A15,0 | A24,0, A25,0, … A31,0 ]   (vpunpckhbw: bytes 8..16 of each block)
+//!      = as u16: lo = [ A0 … A7 | A16 … A23 ], hi = [ A8 … A15 | A24 … A31 ]
+//!
+//! packus_epi16_avx2(lo, hi) = [ A0 … A7, A8 … A15 | A16 … A23, A24 … A31 ] = a
+//! ```
+//!
+//! So the pack undoes the unpack without any instruction crossing blocks. fearless_simd's `widen` gives
+//! contiguous halves instead (`[A0 … A15]`, `[A16 … A31]`), which needs `vextracti128` to widen and a
+//! `vpermq` after the pack to narrow, both slower cross-block shuffles.
+//!
+//! NEON registers are only 128 bits, so there are no blocks, and the widen and narrow come for free
+//! with the arithmetic. `umull` multiplies the low 8 bytes of `a` and `b` into 8 u16 (`a * b` needs
+//! 16 bits, so the multiply widens), and `umull2` does the same for the high 8 bytes: no unpack, no
+//! zero register. `raddhn` adds two u16 registers, rounds, and keeps the high byte of each sum, which
+//! writes 8 bytes to the low half of the result. `raddhn2` writes the high half, keeping the low one:
+//!
+//! ```text
+//! with the bytes a = [ A0 … A15 ] and b = [ B0 … B15 ]:
+//!   lo = umull(a, b)  = [ A0·B0 … A7·B7 ]                       (u16, low 8 bytes)
+//!   hi = umull2(a, b) = [ A8·B8 … A15·B15 ]                     (u16, high 8 bytes)
+//!   res = raddhn(lo, urshr(lo, 8))       = [ lo / 255 ]           (bytes 0..8, the rest zeroed)
+//!   res = raddhn2(res, hi, urshr(hi, 8)) = [ lo / 255, hi / 255 ] (bytes 8..16 added)
+//! ```
+//!
+//! So the 16 bytes stay in order, in 6 instructions where x86 needs 2 unpacks per operand, 2
+//! `pmullw`, 2 `paddw`, 2 `pmulhuw` and a `packuswb`.
 //!
 //! ## Assembly, latency and throughput
 //!
@@ -92,7 +119,7 @@
 //! add + shift is `2 × psrlw 8`, `2 × paddw`, `2 × psrlw 8`, `packuswb`, and `pmulhuw` is
 //! `2 × pmulhuw 0x0101`, `packuswb`.
 //!
-//! Without the trick, as in the lgfae post: half a register of bytes widened with one `pmovzxbw`
+//! Without the trick, as in the glob post: half a register of bytes widened with one `pmovzxbw`
 //! per operand, the same math once, then the narrow: `packuswb` with itself for SSE,
 //! `vextracti128` + `packuswb` for AVX2, `vpmovwb` for AVX-512.
 //!
@@ -162,6 +189,7 @@
 //! So x86 uses `pmulhuw` and NEON uses `urshr` + `raddhn`.
 
 use crate::math::vec4::{Vec4, vec4};
+use crate::raster::bary::AttributeStepper;
 use fearless_simd::{
     Bytes, Simd, SimdBase, SimdFloat, SimdFrom, SimdInto, f32x4, i32x4, u8x16, u8x32, u8x64, u16x8,
     u16x16, u16x32, u32x4,
@@ -547,17 +575,26 @@ pub fn egui_blend_u8_slice_tinted_simd<S: Simd>(
 }
 
 /// Draws `src * tint_fn()` (as unorm) over each `dst[i]`, calling `tint_fn` once per pixel in order, like
-/// `reference::egui_blend_u8_slice_one_src_tinted_fn`.
+/// `reference::egui_blend_u8_slice_one_src_tinted_fn`. `src` is `None` for a white src: `unorm_mult(255, t) == t`.
+///
+/// Pass a constant `None` or `Some`, from a branch at the call site: with a runtime `Option`, LLVM tests it in the
+/// pixel loops instead of unswitching them.
 #[inline(always)]
 pub fn egui_blend_u8_slice_one_src_tinted_fn_simd<S: Simd>(
     simd: S,
-    src: [u8; 4],
-    tint_fn: impl FnMut() -> [u8; 4],
+    src: Option<[u8; 4]>,
+    vert_col_stepper: &mut AttributeStepper<Vec4>,
     dst: &mut [[u8; 4]],
 ) {
-    // unorm_mult(255, t) == t, and untextured shapes have a white src
-    let src = (src != [255; 4]).then_some(src);
-    egui_blend_u8_slice_src_simd(simd, TintFn(tint_fn), src, dst);
+    egui_blend_u8_slice_src_simd(
+        simd,
+        TintFn {
+            simd,
+            vert_col_stepper,
+        },
+        src,
+        dst,
+    );
 }
 
 /// Where the src pixels of [`egui_blend_u8_slice_src_simd`] come from: a slice as long as dst, or a [`TintFn`].
@@ -583,18 +620,40 @@ impl SrcPixels for &[[u8; 4]] {
     }
 }
 
-/// The src pixels from a `tint_fn`, called once per pixel in order.
-struct TintFn<F>(F);
+struct TintFn<'a, S> {
+    simd: S,
+    vert_col_stepper: &'a mut AttributeStepper<Vec4>,
+}
 
-impl<F: FnMut() -> [u8; 4]> SrcPixels for TintFn<F> {
+impl<'a, S: Simd> TintFn<'a, S> {
+    #[inline(always)]
+    fn next_pixel(&mut self) -> [u8; 4] {
+        self.simd.vectorize(|| {
+            let v = vec4_to_u8x4_simd(self.simd, &self.vert_col_stepper.attr);
+            self.vert_col_stepper.col_step();
+            v
+        })
+    }
+}
+
+impl<'a, S: Simd> Iterator for TintFn<'a, S> {
+    type Item = [u8; 4];
+    #[inline(always)]
+    fn next(&mut self) -> Option<[u8; 4]> {
+        Some(self.next_pixel())
+    }
+}
+
+/// The src pixels from a `tint_fn`, called once per pixel in order.
+impl<'a, S: Simd> SrcPixels for TintFn<'a, S> {
     #[inline(always)]
     fn chunks<const N: usize>(&mut self) -> impl Iterator<Item = [[u8; 4]; N]> {
-        core::iter::repeat_with(|| core::array::from_fn(|_| (self.0)()))
+        core::iter::repeat_with(|| core::array::from_fn(|_| self.next_pixel()))
     }
 
     #[inline(always)]
     fn pixels(self) -> impl Iterator<Item = [u8; 4]> {
-        core::iter::repeat_with(self.0)
+        self
     }
 }
 
@@ -1000,7 +1059,22 @@ fn assert_matches_generic<S: Simd>(simd: S) {
                     .for_each(|p| *p = [7, 8, 9, 10]),
                 _ => (),
             }
-            let tints = pseudo_random_pixels(&mut seed, n);
+            // a gradient that goes a bit past 0..1, for the clamping
+            let mut random = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as f32 / u32::MAX as f32
+            };
+            let start = vec4(random(), random(), random(), random()) * 1.2 - Vec4::splat(0.1);
+            let step = (vec4(random(), random(), random(), random()) - Vec4::splat(0.5)) * 0.1;
+            let stepper = || crate::raster::bary::AttributeStepper {
+                base: start,
+                step_x: step,
+                step_y: Vec4::ZERO,
+                row: Vec4::ZERO,
+                attr: start,
+            };
             let one = pseudo_random_pixels(&mut seed, 2);
             let [r, g, b, _] = one[0];
             for one_src in [one[0], [r, g, b, 0], [r, g, b, 255], [255; 4]] {
@@ -1015,19 +1089,28 @@ fn assert_matches_generic<S: Simd>(simd: S) {
                 assert_eq!(a, b, "egui_blend_u8_slice_tinted n={n}");
 
                 let (mut a, mut b) = (dst.clone(), dst.clone());
-                let (mut ta, mut tb) = (tints.iter(), tints.iter());
+                let (mut sa, mut sb) = (stepper(), stepper());
                 egui_blend_u8_slice_one_src_tinted_fn_simd(
                     simd,
-                    one_src,
-                    || *ta.next().unwrap(),
+                    (one_src != [255; 4]).then_some(one_src),
+                    &mut sa,
                     &mut a,
                 );
                 reference::egui_blend_u8_slice_one_src_tinted_fn(
                     one_src,
-                    || *tb.next().unwrap(),
+                    || {
+                        let v = reference::vec4_to_u8x4(&sb.attr);
+                        sb.col_step();
+                        v
+                    },
                     &mut b,
                 );
                 assert_eq!(a, b, "egui_blend_u8_slice_one_src_tinted_fn n={n}");
+                // stepped once per pixel
+                assert_eq!(
+                    sa.attr, sb.attr,
+                    "egui_blend_u8_slice_one_src_tinted_fn steps n={n}"
+                );
 
                 let (mut a, mut b) = (dst.clone(), dst.clone());
                 egui_blend_u8_slice_one_src_simd(simd, one_src, &mut a);

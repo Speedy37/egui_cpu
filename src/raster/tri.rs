@@ -85,16 +85,21 @@ fn draw_tri_impl<
             if alpha_blend && !vert_uvs_vary {
                 let dst = buffer.get_mut_span(ss_start, ss_end, ss_y as u32);
                 if vert_col_vary {
-                    egui_blend_u8_slice_one_src_tinted_fn_simd(
-                        simd,
-                        draw.const_tex_color_u8x4,
-                        || {
-                            let v = vec4_to_u8x4_simd(simd, &vert_col_stepper.attr);
-                            vert_col_stepper.col_step();
-                            v
-                        },
-                        dst,
-                    )
+                    if draw.const_tex_color_u8x4 == [255; 4] {
+                        egui_blend_u8_slice_one_src_tinted_fn_simd(
+                            simd,
+                            None,
+                            &mut vert_col_stepper,
+                            dst,
+                        )
+                    } else {
+                        egui_blend_u8_slice_one_src_tinted_fn_simd(
+                            simd,
+                            Some(draw.const_tex_color_u8x4),
+                            &mut vert_col_stepper,
+                            dst,
+                        )
+                    }
                 } else {
                     egui_blend_u8_slice_one_src_simd(simd, draw.const_tri_color_u8x4, dst)
                 }
