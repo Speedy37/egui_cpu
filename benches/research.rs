@@ -102,6 +102,9 @@ fn unorm_mult(c: &mut Criterion) {
             buffers.bench(&mut group, "sse/half/mulhi", |a, b, out| {
                 sse_half_mulhi_slice(simd, a, b, out)
             });
+            buffers.bench(&mut group, "sse/main", |a, b, out| {
+                sse_unorm_mult_main_slice(simd, a, b, out)
+            });
         }
         if let Some(simd) = level.as_avx2() {
             buffers.bench(&mut group, "avx2/full/shift_add", |a, b, out| {
@@ -141,6 +144,9 @@ fn unorm_mult(c: &mut Criterion) {
         buffers.bench(&mut group, "neon/mulhi", |a, b, out| {
             neon_mulhi_slice(simd, a, b, out)
         });
+        buffers.bench(&mut group, "neon/main", |a, b, out| {
+            neon_unorm_mult_main_slice(simd, a, b, out)
+        });
     }
     group.finish();
 }
@@ -164,6 +170,9 @@ fn blend(c: &mut Criterion) {
             buffers.bench(&mut group, "sse/half", |a, b, out| {
                 sse_blend_half_slice(simd, a, b, out)
             });
+            buffers.bench(&mut group, "sse/main", |a, b, out| {
+                sse_blend_main_slice(simd, a, b, out)
+            });
         }
         if let Some(simd) = level.as_avx2() {
             buffers.bench_in_place(&mut group, "avx2/crate", |src, dst| {
@@ -174,6 +183,9 @@ fn blend(c: &mut Criterion) {
             });
             buffers.bench(&mut group, "avx2/half", |a, b, out| {
                 avx2_blend_half_slice(simd, a, b, out)
+            });
+            buffers.bench(&mut group, "avx2/main", |a, b, out| {
+                avx2_blend_main_slice(simd, a, b, out)
             });
         }
         if let Some(simd) = level.as_avx512() {
@@ -192,6 +204,9 @@ fn blend(c: &mut Criterion) {
     if let Some(simd) = level.as_neon() {
         buffers.bench_in_place(&mut group, "neon/crate", |src, dst| {
             research::crate_blend(simd, src, dst)
+        });
+        buffers.bench(&mut group, "neon/main", |a, b, out| {
+            research::neon::neon_blend_main_slice(simd, a, b, out)
         });
     }
     group.finish();

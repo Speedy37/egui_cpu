@@ -11,6 +11,9 @@
 //!   128-bit block) and packed back (`packuswb`), so the u16 math covers all the pixels of the register.
 //! - `half`: half a register of bytes, widened to one register of u16 (`pmovzxbw`) and narrowed back, as in
 //!   <https://www.lgfae.com/posts/alpha-blend-with-simd/>: each register of u16 math covers half the pixels.
+//! - `main`: the base, the hand-written kernels of the `main` branch (`color/sse41.rs`, `avx2.rs` and `neon.rs` at
+//!   `c70e02d`, before the fearless_simd port): `egui_blend_u8_slice`, 2 pixels per loop with SSE4.1 and NEON, 4 with
+//!   AVX2, and `unorm_mult4x4`, 1 pixel per call with SSE4.1 and NEON (AVX2 used the scalar one).
 //!
 //! To measure one with llvm-mca, build the bench (`cargo bench --features research --no-run`), take the inner loop
 //! of its `_slice` from the binary (`objdump -d --no-show-raw-insn -C`, in `vectorize_*::<…_slice::{closure#0}>`), and run
@@ -53,24 +56,23 @@ macro_rules! slice_loop {
     };
 }
 
-/// [`slice_loop`] of a kernel that reads and writes the low 8 bytes of a 16 bytes register
-#[cfg(target_arch = "x86_64")]
-macro_rules! slice_loop_low8 {
-    ($(#[$doc:meta])* $name:ident, $level:ident, $kernel:ident) => {
+/// [`slice_loop`] of a kernel that reads and writes the low `$bytes` bytes of a 16 bytes register
+macro_rules! slice_loop_low {
+    ($(#[$doc:meta])* $name:ident, $level:ident, $bytes:literal, $kernel:ident) => {
         $(#[$doc])*
         #[inline(never)]
         pub fn $name(simd: $level, a: &[u8], b: &[u8], out: &mut [u8]) {
             simd.vectorize(
                 #[inline(always)]
                 || {
-                    let low8 = |x: &[u8; 8]| -> fearless_simd::u8x16<$level> {
+                    let low = |x: &[u8; $bytes]| -> fearless_simd::u8x16<$level> {
                         let mut bytes = [0; 16];
-                        bytes[..8].copy_from_slice(x);
+                        bytes[..$bytes].copy_from_slice(x);
                         bytes.simd_into(simd)
                     };
-                    for ((a, b), out) in chunks::<8>(a, b, out) {
-                        let res: fearless_simd::u8x16<$level> = $kernel(simd, low8(a).into(), low8(b).into()).simd_into(simd);
-                        out.copy_from_slice(&<[u8; 16]>::from(res)[..8]);
+                    for ((a, b), out) in chunks::<$bytes>(a, b, out) {
+                        let res: fearless_simd::u8x16<$level> = $kernel(simd, low(a).into(), low(b).into()).simd_into(simd);
+                        out.copy_from_slice(&<[u8; 16]>::from(res)[..$bytes]);
                     }
                 },
             )
@@ -427,12 +429,69 @@ pub mod x86 {
         }
     );
 
+    fearless_simd::kernel!(
+        /// Main, SSE4.1 `egui_blend_u8_slice`: the low 8 bytes (2 pixels) widened with `pmovzxbw`, the alpha
+        /// broadcast with `pshuflw` + `pshufhw`, `255 - alpha` with `psubw`, `/ 255` with `pmulhuw`
+        #[inline(always)]
+        pub fn sse_blend_main(sse4: Sse4_2, src8: __m128i, dst8: __m128i) -> __m128i {
+            let (ones, e1, e2) = (
+                _mm_set1_epi16(0x00ff),
+                _mm_set1_epi16(0x0080),
+                _mm_set1_epi16(0x0101),
+            );
+            let (src16, dst16) = (_mm_cvtepu8_epi16(src8), _mm_cvtepu8_epi16(dst8));
+            let a = _mm_shufflehi_epi16::<0b11111111>(_mm_shufflelo_epi16::<0b11111111>(src16));
+            let alpha_compl = _mm_sub_epi16(ones, a);
+            let res16 = _mm_mulhi_epu16(_mm_add_epi16(_mm_mullo_epi16(dst16, alpha_compl), e1), e2);
+            _mm_adds_epu8(_mm_packus_epi16(res16, res16), src8)
+        }
+    );
+
+    fearless_simd::kernel!(
+        /// Main, SSE4.1 `unorm_mult4x4`: the low 4 bytes (1 pixel), shift + add + shift
+        #[inline(always)]
+        pub fn sse_unorm_mult_main(sse4: Sse4_2, a: __m128i, b: __m128i) -> __m128i {
+            let e1 = _mm_set1_epi16(0x0080);
+            let x = _mm_add_epi16(
+                _mm_mullo_epi16(_mm_cvtepu8_epi16(a), _mm_cvtepu8_epi16(b)),
+                e1,
+            );
+            let x = _mm_srli_epi16::<8>(_mm_add_epi16(x, _mm_srli_epi16::<8>(x)));
+            _mm_packus_epi16(x, _mm_setzero_si128())
+        }
+    );
+
+    fearless_simd::kernel!(
+        /// Main, AVX2 `egui_blend_u8_slice`: 16 bytes (4 pixels) widened to a ymm with `vpmovzxbw`, the alpha
+        /// broadcast with `vpshuflw` + `vpshufhw`, `255 - alpha` with `vpxor`, `/ 255` with `vpmulhuw`, narrowed with
+        /// `vextracti128` + `vpackuswb`
+        #[inline(always)]
+        pub fn avx2_blend_main(avx2: Avx2, src8: __m128i, dst8: __m128i) -> __m128i {
+            let (src16, dst16) = (_mm256_cvtepu8_epi16(src8), _mm256_cvtepu8_epi16(dst8));
+            let a =
+                _mm256_shufflehi_epi16::<0b11111111>(_mm256_shufflelo_epi16::<0b11111111>(src16));
+            let alpha_compl = _mm256_xor_si256(_mm256_set1_epi16(0x00ff), a);
+            let res16 = _mm256_add_epi16(
+                _mm256_mullo_epi16(dst16, alpha_compl),
+                _mm256_set1_epi16(128),
+            );
+            let res16 = _mm256_mulhi_epu16(res16, _mm256_set1_epi16(257));
+            let res8 = _mm_packus_epi16(
+                _mm256_castsi256_si128(res16),
+                _mm256_extracti128_si256::<1>(res16),
+            );
+            _mm_adds_epu8(res8, src8)
+        }
+    );
+
     slice_loop!(sse_full_shift_add_slice, Sse4_2, u8x16, sse_full_shift_add);
     slice_loop!(sse_full_mulhi_slice, Sse4_2, u8x16, sse_full_mulhi);
-    slice_loop_low8!(sse_half_shift_add_slice, Sse4_2, sse_half_shift_add);
-    slice_loop_low8!(sse_half_mulhi_slice, Sse4_2, sse_half_mulhi);
+    slice_loop_low!(sse_half_shift_add_slice, Sse4_2, 8, sse_half_shift_add);
+    slice_loop_low!(sse_half_mulhi_slice, Sse4_2, 8, sse_half_mulhi);
     slice_loop!(sse_blend_full_slice, Sse4_2, u8x16, sse_blend_full);
-    slice_loop_low8!(sse_blend_half_slice, Sse4_2, sse_blend_half);
+    slice_loop_low!(sse_blend_half_slice, Sse4_2, 8, sse_blend_half);
+    slice_loop_low!(sse_blend_main_slice, Sse4_2, 8, sse_blend_main);
+    slice_loop_low!(sse_unorm_mult_main_slice, Sse4_2, 4, sse_unorm_mult_main);
 
     slice_loop!(avx2_full_shift_add_slice, Avx2, u8x32, avx2_full_shift_add);
     slice_loop!(avx2_full_mulhi_slice, Avx2, u8x32, avx2_full_mulhi);
@@ -440,6 +499,7 @@ pub mod x86 {
     slice_loop!(avx2_half_mulhi_slice, Avx2, u8x16, avx2_half_mulhi);
     slice_loop!(avx2_blend_full_slice, Avx2, u8x32, avx2_blend_full);
     slice_loop!(avx2_blend_half_slice, Avx2, u8x16, avx2_blend_half);
+    slice_loop!(avx2_blend_main_slice, Avx2, u8x16, avx2_blend_main);
 
     slice_loop!(
         avx512_full_shift_add_slice,
@@ -495,8 +555,45 @@ pub mod neon {
         }
     );
 
+    fearless_simd::kernel!(
+        /// Main, NEON `egui_blend_u8_slice`: the low 8 bytes (2 pixels) widened with `vmovl`, the alpha broadcast with
+        /// 2 lane `dup`s, `/ 255` with shift + add + shift, narrowed with `vqmovn`. The result is in both halves.
+        #[inline(always)]
+        pub fn neon_blend_main(neon: Neon, src: uint8x16_t, dst: uint8x16_t) -> uint8x16_t {
+            let e1 = vdupq_n_u16(0x0080);
+            let src8 = vget_low_u8(src);
+            let (src16, dst16) = (vmovl_u8(src8), vmovl_u8(vget_low_u8(dst)));
+            let a = vcombine_u16(
+                vdup_n_u16(vgetq_lane_u16::<3>(src16)),
+                vdup_n_u16(vgetq_lane_u16::<7>(src16)),
+            );
+            let alpha_compl = vsubq_u16(vdupq_n_u16(0x00ff), a);
+            let res16 = vaddq_u16(vmulq_u16(dst16, alpha_compl), e1);
+            let res16 = vshrq_n_u16::<8>(vaddq_u16(res16, vshrq_n_u16::<8>(res16)));
+            let res8 = vqadd_u8(vqmovn_u16(res16), src8);
+            vcombine_u8(res8, res8)
+        }
+    );
+
+    fearless_simd::kernel!(
+        /// Main, NEON `unorm_mult4x4`: the low 4 bytes (1 pixel), shift + add + shift
+        #[inline(always)]
+        pub fn neon_unorm_mult_main(neon: Neon, a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+            let e1 = vdupq_n_u16(0x0080);
+            let x = vaddq_u16(
+                vmulq_u16(vmovl_u8(vget_low_u8(a)), vmovl_u8(vget_low_u8(b))),
+                e1,
+            );
+            let x = vshrq_n_u16::<8>(vaddq_u16(x, vshrq_n_u16::<8>(x)));
+            let x8 = vqmovn_u16(x);
+            vcombine_u8(x8, x8)
+        }
+    );
+
     slice_loop!(neon_shift_add_slice, Neon, u8x16, neon_shift_add);
     slice_loop!(neon_mulhi_slice, Neon, u8x16, neon_mulhi);
+    slice_loop_low!(neon_blend_main_slice, Neon, 8, neon_blend_main);
+    slice_loop_low!(neon_unorm_mult_main_slice, Neon, 4, neon_unorm_mult_main);
 }
 
 /// The crate's own blend, [`super::egui_blend_u8_slice_simd`], compiled for `simd`
@@ -528,7 +625,6 @@ mod tests {
         assert_eq!(out, expected);
     }
 
-    #[cfg(target_arch = "x86_64")]
     /// The blend against [`super::super::reference::egui_blend_u8`] on 4096 pseudo random pixels, with the alpha
     /// special cases mixed in
     fn check_blend(slice: impl Fn(&[u8], &[u8], &mut [u8])) {
@@ -575,6 +671,8 @@ mod tests {
             check_unorm_mult(|a, b, out| sse_half_mulhi_slice(simd, a, b, out));
             check_blend(|a, b, out| sse_blend_full_slice(simd, a, b, out));
             check_blend(|a, b, out| sse_blend_half_slice(simd, a, b, out));
+            check_blend(|a, b, out| sse_blend_main_slice(simd, a, b, out));
+            check_unorm_mult(|a, b, out| sse_unorm_mult_main_slice(simd, a, b, out));
         }
         if let Some(simd) = level.as_avx2() {
             check_unorm_mult(|a, b, out| avx2_full_shift_add_slice(simd, a, b, out));
@@ -583,6 +681,7 @@ mod tests {
             check_unorm_mult(|a, b, out| avx2_half_mulhi_slice(simd, a, b, out));
             check_blend(|a, b, out| avx2_blend_full_slice(simd, a, b, out));
             check_blend(|a, b, out| avx2_blend_half_slice(simd, a, b, out));
+            check_blend(|a, b, out| avx2_blend_main_slice(simd, a, b, out));
         }
         if let Some(simd) = level.as_avx512() {
             check_unorm_mult(|a, b, out| avx512_full_shift_add_slice(simd, a, b, out));
@@ -601,6 +700,8 @@ mod tests {
         if let Some(simd) = fearless_simd::Level::new().as_neon() {
             check_unorm_mult(|a, b, out| neon_shift_add_slice(simd, a, b, out));
             check_unorm_mult(|a, b, out| neon_mulhi_slice(simd, a, b, out));
+            check_unorm_mult(|a, b, out| neon_unorm_mult_main_slice(simd, a, b, out));
+            check_blend(|a, b, out| neon_blend_main_slice(simd, a, b, out));
         }
     }
 }
