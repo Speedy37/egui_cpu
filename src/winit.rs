@@ -471,7 +471,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     .extend_from_slice(self.input_events.as_slice());
                 self.input_events.clear();
 
-                let full_output = self.egui_context.run(raw_input, |ctx| {
+                let mut full_output = self.egui_context.run_pass(raw_input, |ctx| {
                     self.egui_app.update(
                         ctx,
                         &mut SoftwareBackend {
@@ -681,6 +681,12 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                                 ViewportCommand::StartDrag => {
                                     //UNSUPPORTED
                                 }
+                                ViewportCommand::SetMonitor(_) => {
+                                    //UNSUPPORTED (YET)
+                                }
+                                ViewportCommand::RequestPaintWhileHidden => {
+                                    //UNSUPPORTED
+                                }
                             }
 
                             if die {
@@ -721,7 +727,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     buffer_ref,
                     buffer_state,
                     clipped_primitives,
-                    &full_output.textures_delta,
+                    &mut full_output.textures_delta,
                     full_output.pixels_per_point,
                 );
 
@@ -779,7 +785,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 /// impl App for MyApp {
 ///     fn update(&mut self, ctx: &egui::Context, backend: &mut SoftwareBackend) {
 ///
-///        egui::CentralPanel::default().show(ctx, |ui| {
+///        ctx.root_ui(|ui| {
 ///        ui.label(format!(
 ///           "Frame Time {}ms",
 ///            backend.last_frame_time().unwrap_or_default().as_millis()
@@ -875,6 +881,8 @@ impl SoftwareBackendAppConfiguration {
             window_level: None,
             mouse_passthrough: None,
             window_type: None,
+            override_redirect: None,
+            monitor: None,
         };
 
         Self {

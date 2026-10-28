@@ -234,8 +234,9 @@ fn draw_convex_fan_impl<const SUBPIX_BITS: i32>(
 
 #[cfg(test)]
 mod tests {
+    use ahash::HashMap;
     use alloc::vec;
-    use egui::{Color32, Mesh, Pos2, Rect, TextureId, TextureOptions, ahash::HashMap, pos2, vec2};
+    use egui::{Color32, Mesh, Pos2, Rect, TextureId, TextureOptions, pos2, vec2};
 
     use super::*;
     use crate::{ColorFieldOrder, egui_texture::EguiTexture, render::draw_egui_mesh};

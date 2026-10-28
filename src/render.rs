@@ -13,7 +13,8 @@ use crate::{
         tri::draw_tri,
     },
 };
-use egui::{Pos2, Vec2, ahash::HashMap, epaint::Vertex, vec2};
+use ahash::HashMap;
+use egui::{Pos2, Vec2, epaint::Vertex, vec2};
 use fearless_simd::{Level, Simd};
 
 #[allow(clippy::too_many_arguments)]

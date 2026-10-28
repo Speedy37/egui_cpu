@@ -39,9 +39,10 @@ impl EguiSoftwareTestRender {
 }
 
 impl TestRenderer for EguiSoftwareTestRender {
-    fn handle_delta(&mut self, delta: &TexturesDelta) {
+    fn handle_delta(&mut self, delta: &mut TexturesDelta) {
         self.renderer.inner.set_textures(delta);
         self.renderer.inner.free_textures(delta);
+        delta.clear();
     }
 
     fn render(
@@ -86,7 +87,8 @@ impl TestRenderer for EguiSoftwareTestRender {
             &mut buffer_ref,
             buffer_state,
             paint_jobs,
-            &output.textures_delta,
+            // Already applied by handle_delta
+            &mut TexturesDelta::default(),
             output.pixels_per_point,
         );
 

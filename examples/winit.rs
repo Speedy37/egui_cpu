@@ -20,31 +20,27 @@ impl EguiApp {
         }
     }
 
-    fn ui(&mut self, ctx: &egui::Context) {
-        //egui::CentralPanel::default().show(ctx, |_ui| {
-        self.demo.ui(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        self.demo.ui(ui);
 
-        egui::Window::new("Color Test").show(ctx, |ui| {
+        egui::Window::new("Color Test").show(&ui.ctx().clone(), |ui| {
             egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
                 self.color_test.ui(ui);
             });
         });
-        //});
     }
 }
 
 impl eframe::App for EguiApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx, |_ui| {
-            self.ui(ctx);
-        });
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        EguiApp::ui(self, ui);
     }
 }
 
 impl egui_software_backend::App for EguiApp {
     fn update(&mut self, ctx: &egui::Context, backend: &mut SoftwareBackend) {
-        egui::CentralPanel::default().show(ctx, |_ui| {
-            self.ui(ctx);
+        ctx.root_ui(|ui| {
+            self.ui(ui);
 
             #[cfg(feature = "raster_stats")]
             egui::Window::new("Stats").show(ctx, |ui| {

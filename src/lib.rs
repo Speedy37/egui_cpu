@@ -9,8 +9,8 @@
 //!let mut demo = egui_demo_lib::DemoWindows::default();
 //!let mut sw_render = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
 //!
-//!let out = ctx.run(egui::RawInput::default(), |ctx| {
-//!    demo.ui(ctx);
+//!let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+//!    demo.ui(ui);
 //!});
 //!
 //!let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
@@ -19,7 +19,7 @@
 //!    &mut buffer_ref,
 //!    BufferState::AlwaysBlit,
 //!    primitives,
-//!    &out.textures_delta,
+//!    &mut out.textures_delta,
 //!    out.pixels_per_point,
 //!);
 //!```
@@ -42,7 +42,7 @@
 //!
 //!    impl egui_software_backend::App for EguiApp {
 //!        fn update(&mut self, ctx: &egui::Context, _backend: &mut SoftwareBackend) {
-//!            egui::CentralPanel::default().show(ctx, |ui| {
+//!            ctx.root_ui(|ui| {
 //!                ui.label("Hello World!");
 //!            });
 //!        }
@@ -81,7 +81,8 @@ use std::sync::Arc;
 
 use alloc::{borrow::Cow, vec, vec::Vec};
 
-use egui::{Color32, Mesh, Vec2, ahash::HashMap, vec2};
+use ahash::HashMap;
+use egui::{Color32, Mesh, Vec2, vec2};
 #[cfg(feature = "rayon")]
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
@@ -419,8 +420,8 @@ impl EguiSoftwareRender {
     /// * `buffer_ref` - Buffer to render into.
     /// * `buffer_state` - Tell the render whats the current content of `buffer_ref`
     /// * `paint_jobs` - List of `egui::ClippedPrimitive` from egui to be rendered.
-    /// * `paint_jobs` - List of `egui::ClippedPrimitive` from egui to be rendered.
-    /// * `textures_delta` - The change in egui textures since last frame
+    /// * `textures_delta` - The change in egui textures since last frame. Cleared once applied, as egui requires
+    ///   before dropping it.
     /// * `pixels_per_point` - The number of physical pixels for each logical point.
     ///
     /// # Returns
@@ -431,6 +432,25 @@ impl EguiSoftwareRender {
     /// * `pixels_per_point` non positive
     /// * `buffer_ref` width or height must match `cached_size()` if `!redraw_everything_this_frame`
     pub fn render(
+        &mut self,
+        buffer_ref: &mut BufferMutRef,
+        buffer_state: BufferState,
+        paint_jobs: Vec<egui::ClippedPrimitive>,
+        textures_delta: &mut egui::TexturesDelta,
+        pixels_per_point: f32,
+    ) -> DirtyRect {
+        let dirty_rect = self.render_impl(
+            buffer_ref,
+            buffer_state,
+            paint_jobs,
+            textures_delta,
+            pixels_per_point,
+        );
+        textures_delta.clear();
+        dirty_rect
+    }
+
+    fn render_impl(
         &mut self,
         buffer_ref: &mut BufferMutRef,
         buffer_state: BufferState,
@@ -1291,41 +1311,44 @@ impl EguiSoftwareRenderInner {
         #[cfg(feature = "raster_stats")]
         let start = std::time::Instant::now();
 
-        for (id, delta) in &textures_delta.set {
-            if delta.options.magnification != delta.options.minification {
-                // Would need helper lanes to impl?
-                #[cfg(feature = "log")]
-                log::warn!(
-                    "TextureOptions magnification and minification not matching is unsupported."
-                );
-            }
-            let pixels = match &delta.image {
-                egui::ImageData::Color(image) => {
-                    assert_eq!(image.width() * image.height(), image.pixels.len());
-                    Cow::Borrowed(&image.pixels)
+        // A texture's deltas, in the order to apply them
+        for (id, deltas) in &textures_delta.set {
+            for delta in deltas {
+                if delta.options.magnification != delta.options.minification {
+                    // Would need helper lanes to impl?
+                    #[cfg(feature = "log")]
+                    log::warn!(
+                        "TextureOptions magnification and minification not matching is unsupported."
+                    );
                 }
-            };
-            let size = delta.image.size();
-            if let Some(pos) = delta.pos {
-                if let Some(texture) = self.textures.get_mut(id) {
-                    for y in 0..size[1] {
-                        for x in 0..size[0] {
-                            let src_pos = x + y * size[0];
-                            let dest_pos = (x + pos[0]) + (y + pos[1]) * texture.width;
-                            texture.data[dest_pos] = match self.output_field_order {
-                                ColorFieldOrder::Rgba => pixels[src_pos].to_array(),
-                                ColorFieldOrder::Bgra => {
-                                    swizzle_rgba_bgra(pixels[src_pos].to_array())
-                                }
-                            };
+                let pixels = match &delta.image {
+                    egui::ImageData::Color(image) => {
+                        assert_eq!(image.width() * image.height(), image.pixels.len());
+                        Cow::Borrowed(&image.pixels)
+                    }
+                };
+                let size = delta.image.size();
+                if let Some(pos) = delta.pos {
+                    if let Some(texture) = self.textures.get_mut(id) {
+                        for y in 0..size[1] {
+                            for x in 0..size[0] {
+                                let src_pos = x + y * size[0];
+                                let dest_pos = (x + pos[0]) + (y + pos[1]) * texture.width;
+                                texture.data[dest_pos] = match self.output_field_order {
+                                    ColorFieldOrder::Rgba => pixels[src_pos].to_array(),
+                                    ColorFieldOrder::Bgra => {
+                                        swizzle_rgba_bgra(pixels[src_pos].to_array())
+                                    }
+                                };
+                            }
                         }
                     }
-                }
-            } else {
-                let new_texture =
-                    EguiTexture::new(self.output_field_order, delta.options, size, &pixels);
+                } else {
+                    let new_texture =
+                        EguiTexture::new(self.output_field_order, delta.options, size, &pixels);
 
-                self.textures.insert(*id, new_texture);
+                    self.textures.insert(*id, new_texture);
+                }
             }
         }
 

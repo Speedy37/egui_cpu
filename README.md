@@ -7,13 +7,13 @@ let ctx = egui::Context::default();
 let mut demo = egui_demo_lib::DemoWindows::default();
 let mut sw_render = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
 
-let out = ctx.run(raw_input, |ctx| {
-    demo.ui(ctx);
+let mut out = ctx.run_ui(raw_input, |ui| {
+    demo.ui(ui);
 });
 
 let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
 
-sw_render.render(buffer, &primitives, &out.textures_delta, out.pixels_per_point);
+sw_render.render(buffer, &primitives, &mut out.textures_delta, out.pixels_per_point);
 ```
 
 ## winit quickstart

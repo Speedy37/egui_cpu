@@ -12,7 +12,7 @@ impl EguiApp {
 
 impl egui_software_backend::App for EguiApp {
     fn update(&mut self, ctx: &egui::Context, backend: &mut SoftwareBackend) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+        ctx.root_ui(|ui| {
             let last_frame_time = backend.last_frame_time().unwrap_or_default();
 
             ui.label("Hello World!");

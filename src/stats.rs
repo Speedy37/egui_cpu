@@ -1,8 +1,8 @@
 use crate::alloc::string::ToString;
+use ahash::HashMap;
 use alloc::format;
 use alloc::vec::Vec;
 use core::sync::atomic::{self};
-use egui::ahash::HashMap;
 use egui::mutex::Mutex;
 use std::time::Instant;
 

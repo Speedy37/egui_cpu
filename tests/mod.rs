@@ -15,7 +15,7 @@ mod tests {
     trait TestApp {
         const RESOLUTION: Vec2;
 
-        fn app() -> impl FnMut(&egui::Context);
+        fn app() -> impl FnMut(&mut egui::Ui);
 
         fn prepare_next_run_and_render(_harness: &mut Harness<'_>, _n: usize) -> bool;
     }
@@ -25,10 +25,10 @@ mod tests {
     impl TestApp for DemoTestApp {
         const RESOLUTION: Vec2 = vec2(1280.0, 720.0);
 
-        fn app() -> impl FnMut(&egui::Context) {
+        fn app() -> impl FnMut(&mut egui::Ui) {
             let mut egui_demo = egui_demo_lib::DemoWindows::default();
-            move |ctx: &egui::Context| {
-                egui_demo.ui(&ctx);
+            move |ui: &mut egui::Ui| {
+                egui_demo.ui(ui);
             }
         }
 
@@ -53,11 +53,11 @@ mod tests {
     impl TestApp for Issue11TestApp {
         const RESOLUTION: Vec2 = vec2(200f32, 50f32);
 
-        fn app() -> impl FnMut(&egui::Context) {
+        fn app() -> impl FnMut(&mut egui::Ui) {
             let mut dummy_data = "".to_string();
 
-            move |ctx: &egui::Context| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            move |ui: &mut egui::Ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     ui.text_edit_singleline(&mut dummy_data);
                     ui.label("Frame Counter: 6");
                 });
@@ -75,9 +75,9 @@ mod tests {
     impl TestApp for ClipTestApp {
         const RESOLUTION: Vec2 = vec2(220.0, 130.0);
 
-        fn app() -> impl FnMut(&egui::Context) {
-            |ctx: &egui::Context| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+        fn app() -> impl FnMut(&mut egui::Ui) {
+            |ui: &mut egui::Ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let clips = [
                         [10.0, 10.0, 50.0, 40.0],
                         [60.5, 10.5, 100.5, 40.5],
@@ -160,6 +160,11 @@ mod tests {
                     && px_per_point == 1.0833334
                 {
                     30
+                } else if px_per_point == 1.5 {
+                    // egui's checkerboard is a nearest sampled texture with uvs interpolated per pixel. At 1.5 px per
+                    // point its cell edges fall on pixel centers, where our interpolation and the GPU's can round to
+                    // either cell: the seams between cells differ, up to about 50 pixels per frame.
+                    64
                 } else {
                     8
                 };
@@ -266,8 +271,10 @@ mod tests {
         let mut harness = HarnessBuilder::default()
             .with_size(T::RESOLUTION)
             .with_pixels_per_point(px_per_point)
+            // These tests compare pixels, not accessibility
+            .with_accessibility_check(false)
             .renderer(renderer)
-            .build(T::app());
+            .build_ui(T::app());
 
         let mut n = 0;
         while T::prepare_next_run_and_render(&mut harness, n) {

@@ -20,8 +20,9 @@ impl EguiApp {
         EguiApp::default()
     }
 
-    fn update(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    fn update(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::scroll_area::ScrollArea::both().show(ui, |ui| {
                 if ui
                     .button("Visible(false) -> Wait 5s -> Visible(true)")
@@ -200,14 +201,14 @@ impl EguiApp {
 }
 
 impl eframe::App for EguiApp {
-    fn update(&mut self, ctx: &Context, _frame: &mut Frame) {
-        EguiApp::update(self, ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+        EguiApp::update(self, ui);
     }
 }
 
 impl egui_software_backend::App for EguiApp {
     fn update(&mut self, ctx: &Context, _backend: &mut SoftwareBackend) {
-        EguiApp::update(self, ctx);
+        ctx.root_ui(|ui| EguiApp::update(self, ui));
     }
 }
 
