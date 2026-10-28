@@ -13,12 +13,11 @@
 //!    demo.ui(ui);
 //!});
 //!
-//!let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
-//!
 //!sw_render.render(
 //!    &mut buffer_ref,
 //!    BufferState::AlwaysBlit,
-//!    primitives,
+//!    &ctx,
+//!    out.shapes,
 //!    &mut out.textures_delta,
 //!    out.pixels_per_point,
 //!);
@@ -419,7 +418,8 @@ impl EguiSoftwareRender {
     /// # Arguments
     /// * `buffer_ref` - Buffer to render into.
     /// * `buffer_state` - Tell the render whats the current content of `buffer_ref`
-    /// * `paint_jobs` - List of `egui::ClippedPrimitive` from egui to be rendered.
+    /// * `ctx` - The context that painted `shapes`, for its tessellation options and font atlas.
+    /// * `shapes` - The shapes painted by egui, `FullOutput::shapes`.
     /// * `textures_delta` - The change in egui textures since last frame. Cleared once applied, as egui requires
     ///   before dropping it.
     /// * `pixels_per_point` - The number of physical pixels for each logical point.
@@ -435,10 +435,12 @@ impl EguiSoftwareRender {
         &mut self,
         buffer_ref: &mut BufferMutRef,
         buffer_state: BufferState,
-        paint_jobs: Vec<egui::ClippedPrimitive>,
+        ctx: &egui::Context,
+        shapes: Vec<egui::epaint::ClippedShape>,
         textures_delta: &mut egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> DirtyRect {
+        let paint_jobs = self.inner.tessellate(ctx, shapes, pixels_per_point);
         let dirty_rect = self.render_impl(
             buffer_ref,
             buffer_state,
@@ -591,6 +593,25 @@ impl EguiSoftwareRender {
 }
 
 impl EguiSoftwareRenderInner {
+    /// Tessellates the shapes into meshes with the context, which holds the tessellation options and the font atlas.
+    fn tessellate(
+        &self,
+        ctx: &egui::Context,
+        shapes: Vec<egui::epaint::ClippedShape>,
+        pixels_per_point: f32,
+    ) -> Vec<egui::ClippedPrimitive> {
+        #[cfg(feature = "raster_stats")]
+        let start = std::time::Instant::now();
+
+        let paint_jobs = ctx.tessellate(shapes, pixels_per_point);
+
+        #[cfg(feature = "raster_stats")]
+        {
+            self.stats.tessellate.mark(start);
+        }
+        paint_jobs
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_tiled_impl<P, F, U, R>(
         &mut self,

@@ -701,10 +701,6 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                 self.egui_winit
                     .handle_platform_output(self.window.deref(), full_output.platform_output);
 
-                let clipped_primitives = self
-                    .egui_context
-                    .tessellate(full_output.shapes, full_output.pixels_per_point);
-
                 let mut buffer =
                     self.surface
                         .buffer_mut()
@@ -726,7 +722,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                 let dirty_rect = self.renderer.render(
                     buffer_ref,
                     buffer_state,
-                    clipped_primitives,
+                    &self.egui_context,
+                    full_output.shapes,
                     &mut full_output.textures_delta,
                     full_output.pixels_per_point,
                 );

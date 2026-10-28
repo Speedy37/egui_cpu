@@ -11,9 +11,14 @@ let mut out = ctx.run_ui(raw_input, |ui| {
     demo.ui(ui);
 });
 
-let primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
-
-sw_render.render(buffer, &primitives, &mut out.textures_delta, out.pixels_per_point);
+sw_render.render(
+    buffer,
+    BufferState::AlwaysBlit,
+    &ctx,
+    out.shapes,
+    &mut out.textures_delta,
+    out.pixels_per_point,
+);
 ```
 
 ## winit quickstart

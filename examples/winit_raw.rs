@@ -161,10 +161,6 @@ fn main() {
                         });
                     });
 
-                    let clipped_primitives = app
-                        .egui_ctx
-                        .tessellate(full_output.shapes, full_output.pixels_per_point);
-
                     let mut buffer = app.surface.buffer_mut().unwrap();
                     let age = buffer.age();
                     let buffer_ref = &mut BufferMutRef::new(
@@ -181,7 +177,8 @@ fn main() {
                     let dirty_rect = egui_software_render.render(
                         buffer_ref,
                         buffer_state,
-                        clipped_primitives,
+                        &app.egui_ctx,
+                        full_output.shapes,
                         &mut full_output.textures_delta,
                         full_output.pixels_per_point,
                     );

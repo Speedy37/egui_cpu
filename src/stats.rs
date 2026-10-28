@@ -65,6 +65,7 @@ pub(crate) struct RasterStats {
 #[derive(Default)]
 pub(crate) struct RenderStats {
     pub raster: Mutex<RasterStats>,
+    pub tessellate: DurationStat,
     pub set_textures: DurationStat,
     pub render_prims_to_cache: DurationStat,
     pub update_dirty_rect: DurationStat,
@@ -184,6 +185,7 @@ impl RenderStats {
                         ui.label(format!("{:.3}ms", val.elapsed_secs() * 1000.0));
                         ui.end_row();
                     };
+                    stat("tessellate", &self.tessellate);
                     stat("set_textures", &self.set_textures);
                     stat("render_prims_to_cache", &self.render_prims_to_cache);
                     stat("update_dirty_rect", &self.update_dirty_rect);

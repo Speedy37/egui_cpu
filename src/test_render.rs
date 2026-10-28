@@ -50,8 +50,6 @@ impl TestRenderer for EguiSoftwareTestRender {
         ctx: &egui::Context,
         output: &egui::FullOutput,
     ) -> Result<image::RgbaImage, String> {
-        let paint_jobs = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
-
         let width = (ctx.content_rect().width() * output.pixels_per_point).round() as u32;
         let height = (ctx.content_rect().height() * output.pixels_per_point).round() as u32;
         let len = crate::as_usize(width * height);
@@ -86,7 +84,8 @@ impl TestRenderer for EguiSoftwareTestRender {
         self.renderer.render(
             &mut buffer_ref,
             buffer_state,
-            paint_jobs,
+            ctx,
+            output.shapes.clone(),
             // Already applied by handle_delta
             &mut TexturesDelta::default(),
             output.pixels_per_point,
