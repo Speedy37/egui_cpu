@@ -28,6 +28,8 @@ mod tests {
         fn app() -> impl FnMut(&mut egui::Ui) {
             let mut egui_demo = egui_demo_lib::DemoWindows::default();
             move |ui: &mut egui::Ui| {
+                // For the images of the widget gallery, does nothing once installed
+                egui_extras::install_image_loaders(ui.ctx());
                 egui_demo.ui(ui);
             }
         }
