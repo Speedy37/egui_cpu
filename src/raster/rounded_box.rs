@@ -307,8 +307,19 @@ fn draw_rounded_box_impl(
         (None, shape.fill.to_array(), [0; 4])
     };
 
+    // The pixels covered by a later opaque box, centers inside the hole
+    let hole = shape.hole.translate(offset);
+    let hole_x = (
+        (hole.min.x - 0.5).ceil() as i64,
+        (hole.max.x - 0.5).floor() as i64 + 1,
+    );
+    let hole_y = (
+        (hole.min.y - 0.5).ceil() as i64,
+        (hole.max.y - 0.5).floor() as i64 + 1,
+    );
+
     // The segments of the current row, reused by the next rows while they are the same
-    let mut segments: [(i64, i64, Option<[u8; 4]>); 7] = [(0, 0, None); 7];
+    let mut segments: [(i64, i64, Option<[u8; 4]>); 9] = [(0, 0, None); 9];
     let mut segment_count = 0;
     let mut row_key = None;
     // The src of the pixels of the row whose coverage varies, from x_range.0
@@ -328,7 +339,14 @@ fn draw_rounded_box_impl(
         let corners = o.left.radius > 0.0
             || o.right.radius > 0.0
             || i.is_some_and(|i| i.left.radius > 0.0 || i.right.radius > 0.0);
-        let key = (o.cov_y, o.x_range, o.span, i_cov_y, i_range, i_span);
+        let row_hole = if hole_y.0 <= y && y < hole_y.1 && hole_x.0 < hole_x.1 {
+            hole_x
+        } else {
+            (o.x_range.0, o.x_range.0)
+        };
+        let key = (
+            o.cov_y, o.x_range, o.span, i_cov_y, i_range, i_span, row_hole,
+        );
         if corners || row_key != Some(key) {
             row_key = (!corners).then_some(key);
             segment_count = 0;
@@ -344,6 +362,8 @@ fn draw_rounded_box_impl(
                 i_range.1,
                 i_span.0,
                 i_span.1,
+                row_hole.0,
+                row_hole.1,
             ];
             for p in &mut points {
                 *p = (*p).clamp(o.x_range.0, o.x_range.1);
@@ -357,6 +377,9 @@ fn draw_rounded_box_impl(
                 let within = |range: (i64, i64)| range.0 <= a && b <= range.1;
                 let outside =
                     |range: (i64, i64)| b <= range.0 || range.1 <= a || range.0 == range.1;
+                if within(row_hole) {
+                    continue;
+                }
                 let inner_cov = if outside(i_range) {
                     Some(0.0)
                 } else if within(i_span) {
@@ -442,6 +465,7 @@ mod tests {
             feathering,
             fill: Color32::WHITE,
             stroke: Color32::TRANSPARENT,
+            hole: Rect::NOTHING,
         }
     }
 
@@ -526,6 +550,7 @@ mod tests {
                 feathering: 1.0,
                 fill,
                 stroke: Color32::RED,
+                hole: Rect::NOTHING,
             };
             let (alpha, red) = drawn_area(stroked(Color32::TRANSPARENT));
             assert!((alpha - band).abs() < 0.5, "{r} {width}: {alpha} != {band}");

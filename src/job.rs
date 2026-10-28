@@ -30,6 +30,8 @@ pub(crate) struct BoxShape {
     /// Premultiplied, in the output field order once in pixels
     pub fill: Color32,
     pub stroke: Color32,
+    /// Where a later opaque box of the job covers it: its pixels with a center inside aren't drawn
+    pub hole: Rect,
 }
 
 impl BoxShape {
@@ -51,7 +53,34 @@ impl BoxShape {
         self.corner_radius *= pixels_per_point;
         self.stroke_width *= pixels_per_point;
         self.feathering *= pixels_per_point;
+        self.hole = Rect::from_min_max(
+            self.hole.min * pixels_per_point,
+            self.hole.max * pixels_per_point,
+        );
         self
+    }
+
+    /// The rect it fully covers with an opaque color: the pixels with a center inside are overwritten
+    fn opaque_rect(&self) -> Option<Rect> {
+        let (rect, mut corner_radius) =
+            if self.fill.a() == 255 && (self.stroke_width <= 0.0 || self.stroke.a() == 255) {
+                (self.rect, self.corner_radius)
+            } else if self.fill.a() == 255 {
+                let mut corner_radius = self.corner_radius;
+                corner_radius -= self.stroke_width;
+                (self.rect.shrink(self.stroke_width), corner_radius)
+            } else {
+                return None;
+            };
+        corner_radius = corner_radius.at_least(0.0);
+        let radius = corner_radius
+            .nw
+            .max(corner_radius.ne)
+            .max(corner_radius.sw)
+            .max(corner_radius.se);
+        // Out of the corners and of the ramps
+        let rect = rect.shrink(radius + 0.5 * self.feathering);
+        rect.is_positive().then_some(rect)
     }
 }
 
@@ -134,6 +163,39 @@ impl PaintJob {
         match self.items.last_mut() {
             Some(JobItem::Mesh(mesh)) => mesh,
             _ => unreachable!(),
+        }
+    }
+
+    /// Gives the boxes a hole where a later opaque box of the job covers them: window shadows under their window.
+    fn occlude(&mut self) {
+        // The largest opaque rects of the items after the current one
+        let mut occluders: [Rect; 4] = [Rect::NOTHING; 4];
+        for item in self.items.iter_mut().rev() {
+            let JobItem::Box(shape) = item else {
+                continue;
+            };
+            let bounds = shape.bounds();
+            let area = |rect: Rect| rect.intersect(bounds).area().max(0.0);
+            let best = occluders
+                .iter()
+                .copied()
+                .filter(|rect| rect.is_positive())
+                .max_by(|a, b| area(*a).total_cmp(&area(*b)));
+            // Worth splitting the rows for
+            if let Some(best) = best
+                && area(best) >= 64.0
+            {
+                shape.hole = best.intersect(bounds);
+            }
+            if let Some(rect) = shape.opaque_rect() {
+                let smallest = occluders
+                    .iter_mut()
+                    .min_by(|a, b| a.area().max(0.0).total_cmp(&b.area().max(0.0)))
+                    .expect("not empty");
+                if rect.area() > smallest.area().max(0.0) {
+                    *smallest = rect;
+                }
+            }
         }
     }
 
@@ -230,6 +292,9 @@ pub(crate) fn shapes_to_jobs(
         }
     }
     jobs.retain(|job| !job.items.is_empty());
+    for job in &mut jobs {
+        job.occlude();
+    }
     jobs
 }
 
@@ -435,6 +500,7 @@ impl Converter {
                 feathering,
                 fill,
                 stroke: Color32::TRANSPARENT,
+                hole: Rect::NOTHING,
             }));
         }
 
@@ -498,6 +564,7 @@ impl Converter {
             feathering,
             fill,
             stroke: stroke.color,
+            hole: Rect::NOTHING,
         }))
     }
 
@@ -525,6 +592,7 @@ impl Converter {
             feathering: self.feathering,
             fill,
             stroke: stroke.color,
+            hole: Rect::NOTHING,
         }))
     }
 
@@ -585,6 +653,7 @@ impl Converter {
             feathering,
             fill: stroke.color,
             stroke: Color32::TRANSPARENT,
+            hole: Rect::NOTHING,
         }))
     }
 }

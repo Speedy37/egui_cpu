@@ -911,6 +911,10 @@ impl EguiSoftwareRenderInner {
                             cr.se,
                             shape.stroke_width,
                             shape.feathering,
+                            shape.hole.min.x,
+                            shape.hole.min.y,
+                            shape.hole.max.x,
+                            shape.hole.max.y,
                         ] {
                             hasher.hash(f.to_bits());
                         }
