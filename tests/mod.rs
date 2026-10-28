@@ -27,7 +27,23 @@ mod tests {
 
         fn app() -> impl FnMut(&mut egui::Ui) {
             let mut egui_demo = egui_demo_lib::DemoWindows::default();
+            let mut fonts_set = false;
             move |ui: &mut egui::Ui| {
+                if !fonts_set {
+                    // Color emoji glyphs, before the monochrome ones
+                    let mut fonts = egui::FontDefinitions::default();
+                    fonts.font_data.insert(
+                        "twemoji".to_owned(),
+                        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+                            "fonts/Twemoji.Mozilla.ttf"
+                        ))),
+                    );
+                    for family in fonts.families.values_mut() {
+                        family.insert(1.min(family.len()), "twemoji".to_owned());
+                    }
+                    ui.ctx().set_fonts(fonts);
+                    fonts_set = true;
+                }
                 // For the images of the widget gallery, does nothing once installed
                 egui_extras::install_image_loaders(ui.ctx());
                 egui_demo.ui(ui);
