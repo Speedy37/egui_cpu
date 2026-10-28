@@ -81,7 +81,7 @@ use std::sync::Arc;
 use alloc::{borrow::Cow, vec, vec::Vec};
 
 use ahash::HashMap;
-use egui::{Color32, Vec2, vec2};
+use egui::{Vec2, vec2};
 #[cfg(feature = "rayon")]
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
@@ -919,6 +919,34 @@ impl EguiSoftwareRenderInner {
                         hasher.hash(u32::from_le_bytes(shape.stroke.to_array()));
                         hasher.fnv_wrap();
                     }
+                    JobItem::Text(text) => {
+                        // The glyphs as they are drawn: their rects, atlas rects and colors
+                        for row in &text.galley.rows {
+                            let row_pos = text.pos + row.pos.to_vec2();
+                            hasher.hash(row_pos.x.to_bits());
+                            hasher.hash(row_pos.y.to_bits());
+                            let mesh = &row.visuals.mesh;
+                            for glyph in &row.glyphs {
+                                if glyph.uv_rect.is_nothing() {
+                                    continue;
+                                }
+                                let first = glyph.first_vertex as usize;
+                                let (left_top, right_bottom) =
+                                    (mesh.vertices[first], mesh.vertices[first + 3]);
+                                let color = text.glyph_color(left_top.color, glyph.is_color);
+                                hasher.hash(left_top.pos.x.to_bits());
+                                hasher.hash(left_top.pos.y.to_bits());
+                                hasher.hash(right_bottom.pos.x.to_bits());
+                                hasher.hash(right_bottom.pos.y.to_bits());
+                                hasher.hash(left_top.uv.x.to_bits());
+                                hasher.hash(left_top.uv.y.to_bits());
+                                hasher.hash(u32::from_le_bytes(color.to_array()));
+                                hasher.fnv_wrap();
+                            }
+                        }
+                        hasher.hash(text.pixels_per_point.to_bits());
+                        hasher.fnv_wrap();
+                    }
                 }
             }
             hasher.finalize()
@@ -980,19 +1008,13 @@ impl EguiSoftwareRenderInner {
     ) -> Option<(egui::Rect, Vec2, Vec2, PaintJob)> {
         job.items.retain(|item| match item {
             JobItem::Mesh(mesh) => !mesh.vertices.is_empty() && !mesh.indices.is_empty(),
-            JobItem::Box(_) => true,
+            JobItem::Box(_) | JobItem::Text(_) => true,
         });
         if job.items.is_empty() {
             return None;
         }
         // Rasterizers round the clip rect to whole pixels, which matches the GPU scissor rect of egui_wgpu
-        job.scale_to_pixels(pixels_per_point, |color| match self.output_field_order {
-            ColorFieldOrder::Rgba => color, // egui uses rgba
-            ColorFieldOrder::Bgra => {
-                let d = swizzle_rgba_bgra(color.to_array());
-                Color32::from_rgba_premultiplied(d[0], d[1], d[2], d[3])
-            }
-        });
+        job.scale_to_pixels(pixels_per_point, self.output_field_order);
 
         let mut mesh_min = egui::Vec2::splat(f32::MAX);
         let mut mesh_max = egui::Vec2::splat(-f32::MAX);
@@ -1021,6 +1043,11 @@ impl EguiSoftwareRenderInner {
                 }
                 JobItem::Box(shape) => {
                     let bounds = shape.bounds();
+                    mesh_min = mesh_min.min(bounds.min.to_vec2());
+                    mesh_max = mesh_max.max(bounds.max.to_vec2());
+                }
+                JobItem::Text(text) => {
+                    let bounds = text.bounds();
                     mesh_min = mesh_min.min(bounds.min.to_vec2());
                     mesh_max = mesh_max.max(bounds.max.to_vec2());
                 }

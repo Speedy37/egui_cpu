@@ -12,6 +12,7 @@ use crate::{
         fan::{ConvexFan, draw_convex_fan},
         rect::draw_rect,
         rounded_box::draw_rounded_box,
+        text::draw_text,
         tri::draw_tri,
     },
 };
@@ -47,6 +48,7 @@ pub fn draw_paint_job<const SUBPIX_BITS: i32>(
                 stats,
             ),
             JobItem::Box(shape) => draw_rounded_box(level, buffer, clip_rect, shape, vert_offset),
+            JobItem::Text(text) => draw_text(level, textures, buffer, clip_rect, text, vert_offset),
         }
     }
 }

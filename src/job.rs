@@ -1,14 +1,15 @@
 //! Paint jobs: the shapes of a frame turned into runs of items sharing a clip rect, in paint order. Shapes that are
 //! rasterized natively stay shapes, the others are tessellated into meshes.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
+use crate::{ColorFieldOrder, color::swizzle_rgba_bgra};
 use egui::{
     Color32, Mesh, Pos2, Rect, Stroke, Vec2,
     emath::{GuiRounding as _, NumExt as _, TSTransform},
     epaint::{
-        CircleShape, ClippedShape, CornerRadiusF32, Primitive, RectShape, RoundedRect, Shape,
-        StrokeKind, TessellationOptions, Tessellator,
+        CircleShape, ClippedShape, CornerRadiusF32, Galley, Primitive, RectShape, RoundedRect,
+        Shape, StrokeKind, TessellationOptions, Tessellator, TextShape,
     },
     pos2,
 };
@@ -54,9 +55,65 @@ impl BoxShape {
     }
 }
 
+/// A text whose rows are only glyphs: each one a rect of pixels copied from the font atlas, tinted.
+#[derive(Clone, Debug)]
+pub(crate) struct TextItem {
+    pub galley: Arc<Galley>,
+    /// Rounded to pixels as egui does, in points
+    pub pos: Pos2,
+    pub override_text_color: Option<Color32>,
+    pub fallback_color: Color32,
+    pub opacity_factor: f32,
+    /// Set when the job is scaled to pixels
+    pub pixels_per_point: f32,
+    pub bgra: bool,
+}
+
+impl TextItem {
+    /// The color of a glyph's vertices, as [`Tessellator::tessellate_text`] resolves it, in the output order.
+    #[inline]
+    pub fn glyph_color(&self, color: Color32, is_color: bool) -> Color32 {
+        let mut color = match self.override_text_color {
+            Some(color) => color,
+            None if color == Color32::PLACEHOLDER => self.fallback_color,
+            None => color,
+        };
+        if is_color {
+            // Not tinted: the glyph's own colors, with the text's alpha
+            color = Color32::from_white_alpha(color.a());
+        }
+        if self.opacity_factor < 1.0 {
+            color = color.gamma_multiply(self.opacity_factor);
+        }
+        if self.bgra {
+            let [r, g, b, a] = swizzle_rgba_bgra(color.to_array());
+            color = Color32::from_rgba_premultiplied(r, g, b, a);
+        }
+        color
+    }
+
+    /// The bounds of its rows, in pixels once scaled
+    pub fn bounds(&self) -> Rect {
+        let mut bounds = Rect::NOTHING;
+        for row in &self.galley.rows {
+            if !row.visuals.mesh.is_empty() {
+                bounds |= row
+                    .visuals
+                    .mesh_bounds
+                    .translate(self.pos.to_vec2() + row.pos.to_vec2());
+            }
+        }
+        Rect::from_min_max(
+            bounds.min * self.pixels_per_point,
+            bounds.max * self.pixels_per_point,
+        )
+    }
+}
+
 pub(crate) enum JobItem {
     Mesh(Mesh),
     Box(BoxShape),
+    Text(TextItem),
 }
 
 /// Items drawn in order with the same clip rect.
@@ -81,7 +138,16 @@ impl PaintJob {
     }
 
     /// Converts the positions to pixels and the colors to `field_order`.
-    pub fn scale_to_pixels(&mut self, pixels_per_point: f32, swizzle: impl Fn(Color32) -> Color32) {
+    pub fn scale_to_pixels(&mut self, pixels_per_point: f32, field_order: ColorFieldOrder) {
+        let bgra = matches!(field_order, ColorFieldOrder::Bgra);
+        let swizzle = |color: Color32| {
+            if bgra {
+                let [r, g, b, a] = swizzle_rgba_bgra(color.to_array());
+                Color32::from_rgba_premultiplied(r, g, b, a)
+            } else {
+                color
+            }
+        };
         self.clip_rect = Rect::from_min_max(
             self.clip_rect.min * pixels_per_point,
             self.clip_rect.max * pixels_per_point,
@@ -98,6 +164,10 @@ impl PaintJob {
                     *shape = shape.scaled(pixels_per_point);
                     shape.fill = swizzle(shape.fill);
                     shape.stroke = swizzle(shape.stroke);
+                }
+                JobItem::Text(text) => {
+                    text.pixels_per_point = pixels_per_point;
+                    text.bgra = bgra;
                 }
             }
         }
@@ -153,7 +223,7 @@ pub(crate) fn shapes_to_jobs(
     for job in &mut jobs {
         job.items.retain(|item| match item {
             JobItem::Mesh(mesh) => !mesh.is_empty(),
-            JobItem::Box(_) => true,
+            JobItem::Box(_) | JobItem::Text(_) => true,
         });
         if options.debug_ignore_clip_rects {
             job.clip_rect = Rect::EVERYTHING;
@@ -161,6 +231,17 @@ pub(crate) fn shapes_to_jobs(
     }
     jobs.retain(|job| !job.items.is_empty());
     jobs
+}
+
+/// The job of this clip rect: the last one, or a new one
+fn job(jobs: &mut Vec<PaintJob>, clip_rect: Rect) -> &mut PaintJob {
+    if jobs.last().is_none_or(|job| job.clip_rect != clip_rect) {
+        jobs.push(PaintJob {
+            clip_rect,
+            items: Vec::new(),
+        });
+    }
+    jobs.last_mut().expect("just pushed")
 }
 
 struct Converter {
@@ -205,20 +286,18 @@ impl Converter {
                 }
             }
             Shape::Circle(circle) => self.circle(circle, clip_rect),
+            Shape::Text(text) => {
+                if let Some(text) = self.text(text) {
+                    // Pushed here, the job is borrowed below
+                    self.push_item(clip_rect, JobItem::Text(text));
+                    return;
+                }
+                None
+            }
             Shape::LineSegment { points, stroke } => self.line_segment(*points, *stroke, clip_rect),
             _ => None,
         };
-        if self
-            .jobs
-            .last()
-            .is_none_or(|job| job.clip_rect != clip_rect)
-        {
-            self.jobs.push(PaintJob {
-                clip_rect,
-                items: Vec::new(),
-            });
-        }
-        let job = self.jobs.last_mut().expect("just pushed");
+        let job = job(&mut self.jobs, clip_rect);
 
         if let Some(native) = native {
             if let Some(shape) = native.filter(BoxShape::is_visible) {
@@ -246,6 +325,60 @@ impl Converter {
 }
 
 impl Converter {
+    fn push_item(&mut self, clip_rect: Rect, item: JobItem) {
+        job(&mut self.jobs, clip_rect).items.push(item);
+    }
+
+    /// A [`TextShape`] whose rows are only upright glyph rects: None for the texts to tessellate (rotated, italics,
+    /// backgrounds, underlines and strikethroughs).
+    fn text(&self, shape: &TextShape) -> Option<TextItem> {
+        let TextShape {
+            pos,
+            ref galley,
+            underline,
+            override_text_color,
+            fallback_color,
+            opacity_factor,
+            angle,
+        } = *shape;
+        if angle != 0.0
+            || underline != Stroke::NONE
+            || galley.pixels_per_point != self.pixels_per_point
+        {
+            return None;
+        }
+        for row in &galley.rows {
+            let visuals = &row.visuals;
+            if visuals.glyph_vertex_range != (0..visuals.mesh.vertices.len()) {
+                return None;
+            }
+            // Italics are sheared: the left top corner isn't above the left bottom one
+            if visuals
+                .mesh
+                .vertices
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|quad| quad[0].pos.x != quad[2].pos.x || quad[1].pos.x != quad[3].pos.x)
+            {
+                return None;
+            }
+        }
+        Some(TextItem {
+            galley: galley.clone(),
+            pos: if self.options.round_text_to_pixels {
+                pos.round_to_pixels(self.pixels_per_point)
+            } else {
+                pos
+            },
+            override_text_color,
+            fallback_color,
+            opacity_factor,
+            pixels_per_point: 1.0,
+            bgra: false,
+        })
+    }
+
     /// A [`RectShape`] with the geometry [`Tessellator::tessellate_rect`] gives it: Some(None) if invisible, None for
     /// the rectangles to tessellate.
     fn rect(&self, shape: &RectShape) -> Option<Option<BoxShape>> {
