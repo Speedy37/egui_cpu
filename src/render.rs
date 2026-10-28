@@ -10,8 +10,8 @@ use crate::{
     },
     raster::{
         fan::{ConvexFan, draw_convex_fan},
-        fill_rect::draw_fill_rect,
         rect::draw_rect,
+        rounded_box::draw_rounded_box,
         tri::draw_tri,
     },
 };
@@ -46,7 +46,7 @@ pub fn draw_paint_job<const SUBPIX_BITS: i32>(
                 #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
                 stats,
             ),
-            JobItem::FillRect(fill) => draw_fill_rect(level, buffer, clip_rect, fill, vert_offset),
+            JobItem::Box(shape) => draw_rounded_box(level, buffer, clip_rect, shape, vert_offset),
         }
     }
 }

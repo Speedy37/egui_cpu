@@ -4,30 +4,42 @@
 use alloc::vec::Vec;
 
 use egui::{
-    Color32, Mesh, Rect, Stroke,
+    Color32, Mesh, Pos2, Rect, Stroke, Vec2,
     emath::{GuiRounding as _, NumExt as _, TSTransform},
     epaint::{
-        ClippedShape, CornerRadiusF32, Primitive, RectShape, RoundedRect, Shape, StrokeKind,
-        TessellationOptions, Tessellator,
+        CircleShape, ClippedShape, CornerRadiusF32, Primitive, RectShape, RoundedRect, Shape,
+        StrokeKind, TessellationOptions, Tessellator,
     },
     pos2,
 };
 
-/// A rectangle filled with one color, with the anti-aliasing (or the blur) of egui's tessellation: a linear ramp
-/// `feathering` wide centered on the border.
+/// A rounded rectangle filled with one color and stroked inside its border with another, with the anti-aliasing (or
+/// the blur) of egui's tessellation: linear ramps `feathering` wide centered on the borders. Rectangles, circles and
+/// straight line segments.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FillRect {
+pub(crate) struct BoxShape {
+    /// The outer border
     pub rect: Rect,
     pub corner_radius: CornerRadiusF32,
+    /// The number of segments egui paths each corner with, [`quadrant_segments`]: nw, ne, sw, se
+    pub corner_segments: [u8; 4],
+    /// The stroke is between the border and the border shrunk by its width, 0 without a stroke
+    pub stroke_width: f32,
     pub feathering: f32,
     /// Premultiplied, in the output field order once in pixels
-    pub color: Color32,
+    pub fill: Color32,
+    pub stroke: Color32,
 }
 
-impl FillRect {
+impl BoxShape {
     /// The pixels it can touch
     pub fn bounds(&self) -> Rect {
         self.rect.expand(0.5 * self.feathering)
+    }
+
+    fn is_visible(&self) -> bool {
+        self.fill != Color32::TRANSPARENT
+            || (self.stroke_width > 0.0 && self.stroke != Color32::TRANSPARENT)
     }
 
     fn scaled(mut self, pixels_per_point: f32) -> Self {
@@ -36,6 +48,7 @@ impl FillRect {
             self.rect.max * pixels_per_point,
         );
         self.corner_radius *= pixels_per_point;
+        self.stroke_width *= pixels_per_point;
         self.feathering *= pixels_per_point;
         self
     }
@@ -43,7 +56,7 @@ impl FillRect {
 
 pub(crate) enum JobItem {
     Mesh(Mesh),
-    FillRect(FillRect),
+    Box(BoxShape),
 }
 
 /// Items drawn in order with the same clip rect.
@@ -81,9 +94,10 @@ impl PaintJob {
                         v.color = swizzle(v.color);
                     }
                 }
-                JobItem::FillRect(fill) => {
-                    *fill = fill.scaled(pixels_per_point);
-                    fill.color = swizzle(fill.color);
+                JobItem::Box(shape) => {
+                    *shape = shape.scaled(pixels_per_point);
+                    shape.fill = swizzle(shape.fill);
+                    shape.stroke = swizzle(shape.stroke);
                 }
             }
         }
@@ -139,7 +153,7 @@ pub(crate) fn shapes_to_jobs(
     for job in &mut jobs {
         job.items.retain(|item| match item {
             JobItem::Mesh(mesh) => !mesh.is_empty(),
-            JobItem::FillRect(_) => true,
+            JobItem::Box(_) => true,
         });
         if options.debug_ignore_clip_rects {
             job.clip_rect = Rect::EVERYTHING;
@@ -178,6 +192,22 @@ impl Converter {
             return;
         }
 
+        // The shapes rasterized natively: Some(None) if invisible. Transformed shapes are tessellated.
+        let native = match &shape {
+            _ if transform != TSTransform::IDENTITY => None,
+            Shape::Rect(rect) => {
+                if self.options.coarse_tessellation_culling
+                    && !rect.visual_bounding_rect().intersects(clip_rect)
+                {
+                    Some(None)
+                } else {
+                    self.rect(rect)
+                }
+            }
+            Shape::Circle(circle) => self.circle(circle, clip_rect),
+            Shape::LineSegment { points, stroke } => self.line_segment(*points, *stroke, clip_rect),
+            _ => None,
+        };
         if self
             .jobs
             .last()
@@ -190,18 +220,14 @@ impl Converter {
         }
         let job = self.jobs.last_mut().expect("just pushed");
 
-        if transform == TSTransform::IDENTITY {
-            if let Shape::Rect(rect) = &shape
-                && let Some(fill) =
-                    fill_rect(rect, self.feathering, self.pixels_per_point, &self.options)
-            {
-                let culled = self.options.coarse_tessellation_culling
-                    && !rect.visual_bounding_rect().intersects(clip_rect);
-                if fill.color != Color32::TRANSPARENT && !culled {
-                    job.items.push(JobItem::FillRect(fill));
-                }
-                return;
+        if let Some(native) = native {
+            if let Some(shape) = native.filter(BoxShape::is_visible) {
+                job.items.push(JobItem::Box(shape));
             }
+            return;
+        }
+
+        if transform == TSTransform::IDENTITY {
             self.tessellator.set_clip_rect(clip_rect);
             let mesh = job.mesh(shape.texture_id());
             self.tessellator.tessellate_shape(shape, mesh);
@@ -219,125 +245,250 @@ impl Converter {
     }
 }
 
-/// The fill of a [`RectShape`] without a stroke, with the geometry [`Tessellator::tessellate_rect`] gives it. None for
-/// the rectangles to tessellate.
-fn fill_rect(
-    shape: &RectShape,
-    feathering: f32,
-    pixels_per_point: f32,
-    options: &TessellationOptions,
-) -> Option<FillRect> {
-    let RectShape {
-        mut rect,
-        corner_radius,
-        mut fill,
-        mut stroke,
-        stroke_kind,
-        round_to_pixels,
-        mut blur_width,
-        ref brush,
-        angle,
-    } = *shape;
-    if angle != 0.0 || brush.is_some() {
-        return None;
-    }
-
-    let mut corner_radius = CornerRadiusF32::from(corner_radius);
-    let round_to_pixels = round_to_pixels.unwrap_or(options.round_rects_to_pixels);
-
-    if stroke.width == 0.0 {
-        stroke.color = Color32::TRANSPARENT;
-    }
-
-    rect.min = rect.min.at_least(pos2(-1e7, -1e7));
-    rect.max = rect.max.at_most(pos2(1e7, 1e7));
-
-    if !stroke.is_empty() {
-        let rect_with_stroke = match stroke_kind {
-            StrokeKind::Inside => rect,
-            StrokeKind::Middle => rect.expand(stroke.width * 0.5),
-            StrokeKind::Outside => rect.expand(stroke.width),
-        };
-        if rect_with_stroke.size().min_elem() > 2.0 * stroke.width + 0.5 * feathering {
+impl Converter {
+    /// A [`RectShape`] with the geometry [`Tessellator::tessellate_rect`] gives it: Some(None) if invisible, None for
+    /// the rectangles to tessellate.
+    fn rect(&self, shape: &RectShape) -> Option<Option<BoxShape>> {
+        let RectShape {
+            mut rect,
+            corner_radius,
+            mut fill,
+            mut stroke,
+            stroke_kind,
+            round_to_pixels,
+            mut blur_width,
+            ref brush,
+            angle,
+        } = *shape;
+        if angle != 0.0 || brush.is_some() {
             return None;
         }
-        // The stroke covers the fill, blended over it
-        rect = rect_with_stroke;
-        fill = stroke.color;
-        stroke = Stroke::NONE;
-    }
+        let pixels_per_point = self.pixels_per_point;
+        let feathering = self.feathering;
 
-    if rect.width() <= 2.0 * feathering || rect.height() <= 2.0 * feathering {
-        // egui tessellates thin rectangles as line segments: not rounded to pixels, without corners nor blur
-        return Some(FillRect {
-            rect,
-            corner_radius: CornerRadiusF32::ZERO,
-            feathering,
-            color: fill,
-        });
-    }
+        let mut corner_radius = CornerRadiusF32::from(corner_radius);
+        let round_to_pixels = round_to_pixels.unwrap_or(self.options.round_rects_to_pixels);
 
-    if round_to_pixels {
-        rect = match stroke_kind {
-            StrokeKind::Inside | StrokeKind::Outside => rect.round_to_pixels(pixels_per_point),
-            // Stroke::round_rect_to_pixel
+        if stroke.width == 0.0 {
+            stroke.color = Color32::TRANSPARENT;
+        }
+
+        rect.min = rect.min.at_least(pos2(-1e7, -1e7));
+        rect.max = rect.max.at_most(pos2(1e7, 1e7));
+
+        if !stroke.is_empty() {
+            let rect_with_stroke = match stroke_kind {
+                StrokeKind::Inside => rect,
+                StrokeKind::Middle => rect.expand(stroke.width * 0.5),
+                StrokeKind::Outside => rect.expand(stroke.width),
+            };
+            if rect_with_stroke.size().min_elem() <= 2.0 * stroke.width + 0.5 * feathering {
+                // The stroke covers the fill, blended over it
+                rect = rect_with_stroke;
+                fill = stroke.color;
+                stroke = Stroke::NONE;
+            }
+        }
+
+        if stroke.is_empty()
+            && (rect.width() <= 2.0 * feathering || rect.height() <= 2.0 * feathering)
+        {
+            // egui tessellates thin rectangles as line segments: not rounded to pixels, without corners nor blur
+            return Some(Some(BoxShape {
+                rect,
+                corner_radius: CornerRadiusF32::ZERO,
+                corner_segments: [0; 4],
+                stroke_width: 0.0,
+                feathering,
+                fill,
+                stroke: Color32::TRANSPARENT,
+            }));
+        }
+
+        if round_to_pixels {
+            rect = match stroke_kind {
+                StrokeKind::Inside | StrokeKind::Outside => rect.round_to_pixels(pixels_per_point),
+                StrokeKind::Middle => round_rect_to_pixel(stroke.width, pixels_per_point, rect),
+            };
+        }
+
+        let mut feathering = feathering;
+        if feathering < blur_width {
+            let eps = 0.1;
+            blur_width = blur_width
+                .at_most(rect.size().min_elem() - eps - 2.0 * stroke.width)
+                .at_least(0.0);
+            corner_radius += 0.5 * blur_width;
+            feathering = feathering.max(blur_width);
+        }
+
+        // The outer border, the stroke is inside it. A transparent stroke still takes its width from the fill.
+        let original_cr = corner_radius;
+        match stroke_kind {
+            StrokeKind::Inside => {}
             StrokeKind::Middle => {
-                let width = stroke.width;
-                if width > 0.0
-                    && (width <= 1.0 / pixels_per_point
-                        || (pixels_per_point * width * 0.5 + 0.25).fract() > 0.5)
-                {
-                    rect.round_to_pixel_center(pixels_per_point)
-                } else {
-                    rect.round_to_pixels(pixels_per_point)
-                }
+                rect = rect.expand(stroke.width * 0.5);
+                corner_radius += stroke.width * 0.5;
+            }
+            StrokeKind::Outside => {
+                rect = rect.expand(stroke.width);
+                corner_radius += stroke.width;
+            }
+        }
+        let min_outside_cr = stroke.width + 0.1;
+        let tweak = |original: f32, cr: f32| {
+            if original == 0.0 {
+                0.0
+            } else {
+                (cr + 0.4).max(min_outside_cr)
             }
         };
+        corner_radius = CornerRadiusF32 {
+            nw: tweak(original_cr.nw, corner_radius.nw),
+            ne: tweak(original_cr.ne, corner_radius.ne),
+            sw: tweak(original_cr.sw, corner_radius.sw),
+            se: tweak(original_cr.se, corner_radius.se),
+        };
+        let (rect, corner_radius) = RoundedRect::new(rect, corner_radius).into_parts();
+
+        Some(Some(BoxShape {
+            rect,
+            corner_radius,
+            corner_segments: [
+                corner_radius.nw,
+                corner_radius.ne,
+                corner_radius.sw,
+                corner_radius.se,
+            ]
+            .map(quadrant_segments),
+            stroke_width: stroke.width,
+            feathering,
+            fill,
+            stroke: stroke.color,
+        }))
     }
 
-    let mut feathering = feathering;
-    if feathering < blur_width {
-        let eps = 0.1;
-        blur_width = blur_width
-            .at_most(rect.size().min_elem() - eps - 2.0 * stroke.width)
-            .at_least(0.0);
-        corner_radius += 0.5 * blur_width;
-        feathering = feathering.max(blur_width);
+    /// A [`CircleShape`] as [`Tessellator::tessellate_circle`] paths it: the stroke outside the radius.
+    fn circle(&self, shape: &CircleShape, clip_rect: Rect) -> Option<Option<BoxShape>> {
+        let CircleShape {
+            center,
+            radius,
+            fill,
+            stroke,
+        } = *shape;
+        if radius <= 0.0
+            || (self.options.coarse_tessellation_culling
+                && !clip_rect.expand(radius + stroke.width).contains(center))
+        {
+            return Some(None);
+        }
+        let outer = radius + stroke.width;
+        Some(Some(BoxShape {
+            rect: Rect::from_center_size(center, Vec2::splat(2.0 * outer)),
+            corner_radius: CornerRadiusF32::same(outer),
+            // The stroke moves the vertices of the circle's path outward
+            corner_segments: [quadrant_segments(radius); 4],
+            stroke_width: stroke.width,
+            feathering: self.feathering,
+            fill,
+            stroke: stroke.color,
+        }))
     }
 
-    // The outer border, a transparent stroke still widens it
-    let original_cr = corner_radius;
-    match stroke_kind {
-        StrokeKind::Inside => {}
-        StrokeKind::Middle => {
-            rect = rect.expand(stroke.width * 0.5);
-            corner_radius += stroke.width * 0.5;
+    /// A horizontal or vertical line segment as [`Tessellator::tessellate_line_segment`] strokes it, None for the
+    /// others.
+    fn line_segment(
+        &self,
+        mut points: [Pos2; 2],
+        stroke: Stroke,
+        clip_rect: Rect,
+    ) -> Option<Option<BoxShape>> {
+        let [a, b] = &mut points;
+        let vertical = a.x == b.x;
+        if !vertical && a.y != b.y || *a == *b {
+            return None;
         }
-        StrokeKind::Outside => {
-            rect = rect.expand(stroke.width);
-            corner_radius += stroke.width;
+        if stroke.is_empty()
+            || (self.options.coarse_tessellation_culling
+                && !clip_rect.intersects(Rect::from_two_pos(*a, *b).expand(stroke.width)))
+        {
+            return Some(None);
         }
-    }
-    let min_outside_cr = stroke.width + 0.1;
-    let tweak = |original: f32, cr: f32| {
-        if original == 0.0 {
+
+        let feathering = self.feathering;
+        let pixels_per_point = self.pixels_per_point;
+        // (along, across) the line
+        let (mut along, mut across) = if vertical {
+            ([a.y, b.y], a.x)
+        } else {
+            ([a.x, b.x], a.y)
+        };
+        if self.options.round_line_segments_to_pixels {
+            across = round_center_to_pixel(stroke.width, pixels_per_point, across);
+            // egui shrinks the line by a quarter pixel on each end before rounding them to pixel centers
+            let quarter_pixel = 0.25 * feathering;
+            let sign = if along[0] < along[1] { 1.0 } else { -1.0 };
+            along[0] = (along[0] + sign * quarter_pixel).round_to_pixel_center(pixels_per_point);
+            along[1] = (along[1] - sign * quarter_pixel).round_to_pixel_center(pixels_per_point);
+        }
+        // Thick lines have caps: a ramp from the ends out to a feathering past them
+        let cap = if stroke.width <= 0.9 * feathering {
             0.0
         } else {
-            (cr + 0.4).max(min_outside_cr)
-        }
-    };
-    corner_radius = CornerRadiusF32 {
-        nw: tweak(original_cr.nw, corner_radius.nw),
-        ne: tweak(original_cr.ne, corner_radius.ne),
-        sw: tweak(original_cr.sw, corner_radius.sw),
-        se: tweak(original_cr.se, corner_radius.se),
-    };
-    let (rect, corner_radius) = RoundedRect::new(rect, corner_radius).into_parts();
+            0.5 * feathering
+        };
+        let (along_min, along_max) = (along[0].min(along[1]) - cap, along[0].max(along[1]) + cap);
+        let (across_min, across_max) = (across - 0.5 * stroke.width, across + 0.5 * stroke.width);
+        let rect = if vertical {
+            Rect::from_min_max(pos2(across_min, along_min), pos2(across_max, along_max))
+        } else {
+            Rect::from_min_max(pos2(along_min, across_min), pos2(along_max, across_max))
+        };
+        Some(Some(BoxShape {
+            rect,
+            corner_radius: CornerRadiusF32::ZERO,
+            corner_segments: [0; 4],
+            stroke_width: 0.0,
+            feathering,
+            fill: stroke.color,
+            stroke: Color32::TRANSPARENT,
+        }))
+    }
+}
 
-    Some(FillRect {
-        rect,
-        corner_radius,
-        feathering,
-        color: fill,
-    })
+/// The number of segments of a quarter circle of this radius (in points) in egui's paths, as `add_circle_quadrant`
+pub(crate) fn quadrant_segments(radius: f32) -> u8 {
+    match radius {
+        r if r <= 0.0 => 0,
+        r if r <= 2.0 => 2,
+        r if r <= 5.0 => 4,
+        r if r < 18.0 => 8,
+        r if r < 50.0 => 16,
+        _ => 32,
+    }
+}
+
+/// `Stroke::round_center_to_pixel`
+fn round_center_to_pixel(width: f32, pixels_per_point: f32, coord: f32) -> f32 {
+    if width <= 1.0 / pixels_per_point || is_nearest_integer_odd(pixels_per_point * width) {
+        coord.round_to_pixel_center(pixels_per_point)
+    } else {
+        coord.round_to_pixels(pixels_per_point)
+    }
+}
+
+/// `Stroke::round_rect_to_pixel`
+fn round_rect_to_pixel(width: f32, pixels_per_point: f32, rect: Rect) -> Rect {
+    if width <= 0.0 {
+        rect.round_to_pixels(pixels_per_point)
+    } else if width <= 1.0 / pixels_per_point || is_nearest_integer_odd(pixels_per_point * width) {
+        rect.round_to_pixel_center(pixels_per_point)
+    } else {
+        rect.round_to_pixels(pixels_per_point)
+    }
+}
+
+/// epaint's
+fn is_nearest_integer_odd(x: f32) -> bool {
+    (x * 0.5 + 0.25).fract() > 0.5
 }

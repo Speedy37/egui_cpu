@@ -898,22 +898,25 @@ impl EguiSoftwareRenderInner {
                         }
                         hasher.hash_wrap(mesh.indices.len() as u32);
                     }
-                    JobItem::FillRect(fill) => {
-                        let cr = fill.corner_radius;
+                    JobItem::Box(shape) => {
+                        let cr = shape.corner_radius;
                         for f in [
-                            fill.rect.min.x,
-                            fill.rect.min.y,
-                            fill.rect.max.x,
-                            fill.rect.max.y,
+                            shape.rect.min.x,
+                            shape.rect.min.y,
+                            shape.rect.max.x,
+                            shape.rect.max.y,
                             cr.nw,
                             cr.ne,
                             cr.sw,
                             cr.se,
-                            fill.feathering,
+                            shape.stroke_width,
+                            shape.feathering,
                         ] {
                             hasher.hash(f.to_bits());
                         }
-                        hasher.hash(u32::from_le_bytes(fill.color.to_array()));
+                        hasher.hash(u32::from_le_bytes(shape.corner_segments));
+                        hasher.hash(u32::from_le_bytes(shape.fill.to_array()));
+                        hasher.hash(u32::from_le_bytes(shape.stroke.to_array()));
                         hasher.fnv_wrap();
                     }
                 }
@@ -977,7 +980,7 @@ impl EguiSoftwareRenderInner {
     ) -> Option<(egui::Rect, Vec2, Vec2, PaintJob)> {
         job.items.retain(|item| match item {
             JobItem::Mesh(mesh) => !mesh.vertices.is_empty() && !mesh.indices.is_empty(),
-            JobItem::FillRect(_) => true,
+            JobItem::Box(_) => true,
         });
         if job.items.is_empty() {
             return None;
@@ -1016,8 +1019,8 @@ impl EguiSoftwareRenderInner {
                         }
                     }
                 }
-                JobItem::FillRect(fill) => {
-                    let bounds = fill.bounds();
+                JobItem::Box(shape) => {
+                    let bounds = shape.bounds();
                     mesh_min = mesh_min.min(bounds.min.to_vec2());
                     mesh_max = mesh_max.max(bounds.max.to_vec2());
                 }

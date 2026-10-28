@@ -159,10 +159,7 @@ mod tests {
                 let failed_px_count_thresold = if caching_mode == SoftwareRenderCaching::BlendTiled
                     && px_per_point == 1.0833334
                 {
-                    // The rounded rects are rasterized natively, with round corners where egui tessellates
-                    // polygons: their anti-aliased edge pixels differ by a few levels, which the tiled
-                    // compositing rounds once more
-                    40
+                    30
                 } else if px_per_point == 1.5 {
                     // egui's checkerboard is a nearest sampled texture with uvs interpolated per pixel. At 1.5 px per
                     // point its cell edges fall on pixel centers, where our interpolation and the GPU's can round to
