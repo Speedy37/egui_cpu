@@ -81,7 +81,7 @@ use std::sync::Arc;
 use alloc::{borrow::Cow, vec, vec::Vec};
 
 use ahash::HashMap;
-use egui::{Color32, Mesh, Vec2, vec2};
+use egui::{Color32, Vec2, vec2};
 #[cfg(feature = "rayon")]
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
@@ -94,13 +94,15 @@ use crate::{
     dirty_rect::{ComputeTiledDirtyRects, DirtyRect},
     egui_texture::EguiTexture,
     hash::Hash32,
-    render::{draw_egui_mesh, egui_orient2df},
+    job::{JobItem, PaintJob},
+    render::{draw_paint_job, egui_orient2df},
 };
 
 pub(crate) mod color;
 pub(crate) mod dirty_rect;
 pub(crate) mod egui_texture;
 pub(crate) mod hash;
+pub(crate) mod job;
 pub(crate) mod math;
 pub(crate) mod raster;
 pub(crate) mod render;
@@ -456,7 +458,7 @@ impl EguiSoftwareRender {
         &mut self,
         buffer_ref: &mut BufferMutRef,
         buffer_state: BufferState,
-        paint_jobs: Vec<egui::ClippedPrimitive>,
+        paint_jobs: Vec<PaintJob>,
         textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> DirtyRect {
@@ -550,7 +552,7 @@ impl EguiSoftwareRender {
         &mut self,
         buffer_ref: &mut BufferMutRef,
         buffer_state: BufferState,
-        paint_jobs: Vec<egui::ClippedPrimitive>,
+        paint_jobs: Vec<PaintJob>,
         textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> DirtyRect {
@@ -570,7 +572,7 @@ impl EguiSoftwareRender {
         &mut self,
         buffer_ref: &mut BufferMutRef,
         buffer_state: BufferState,
-        paint_jobs: Vec<egui::ClippedPrimitive>,
+        paint_jobs: Vec<PaintJob>,
         textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> DirtyRect {
@@ -593,17 +595,20 @@ impl EguiSoftwareRender {
 }
 
 impl EguiSoftwareRenderInner {
-    /// Tessellates the shapes into meshes with the context, which holds the tessellation options and the font atlas.
+    /// Turns the shapes into paint jobs, tessellating those that aren't rasterized natively with the context's
+    /// tessellation options.
     fn tessellate(
         &self,
         ctx: &egui::Context,
         shapes: Vec<egui::epaint::ClippedShape>,
         pixels_per_point: f32,
-    ) -> Vec<egui::ClippedPrimitive> {
+    ) -> Vec<PaintJob> {
         #[cfg(feature = "raster_stats")]
         let start = std::time::Instant::now();
 
-        let paint_jobs = ctx.tessellate(shapes, pixels_per_point);
+        let options = ctx.tessellation_options(|options| *options);
+        let font_tex_size = ctx.fonts(|fonts| fonts.font_image_size());
+        let paint_jobs = job::shapes_to_jobs(pixels_per_point, options, font_tex_size, shapes);
 
         #[cfg(feature = "raster_stats")]
         {
@@ -618,7 +623,7 @@ impl EguiSoftwareRenderInner {
         cached_primitives: &mut HashMap<u32, P>,
         buffer_ref: &mut BufferMutRef,
         buffer_state: BufferState,
-        paint_jobs: Vec<egui::ClippedPrimitive>,
+        paint_jobs: Vec<PaintJob>,
         textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
         f_render_prims_to_cache: F,
@@ -627,7 +632,7 @@ impl EguiSoftwareRenderInner {
     ) -> DirtyRect
     where
         P: DerefMut<Target = CacheReuse> + Sync + Send,
-        F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, Mesh) -> P + Sync + Send,
+        F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, PaintJob) -> P + Sync + Send,
         U: Fn(&mut Self, BufferStateFlag, DirtyRect, &HashMap<u32, P>),
         R: Fn(&Self, &[&P], &mut BufferMutRef, DirtyRect, bool),
     {
@@ -715,7 +720,7 @@ impl EguiSoftwareRenderInner {
         &mut self,
         direct_draw_buffer: &mut BufferMutRef,
         buffer_state: BufferState,
-        paint_jobs: Vec<egui::ClippedPrimitive>,
+        paint_jobs: Vec<PaintJob>,
         textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
     ) {
@@ -743,7 +748,7 @@ impl EguiSoftwareRenderInner {
 
             let render_in_low_precision = mesh_size.x > 4096.0 || mesh_size.y > 4096.0;
             if render_in_low_precision {
-                draw_egui_mesh::<2>(
+                draw_paint_job::<2>(
                     self.simd_level,
                     &self.textures,
                     direct_draw_buffer,
@@ -756,7 +761,7 @@ impl EguiSoftwareRenderInner {
                     &mut self.stats,
                 );
             } else {
-                draw_egui_mesh::<8>(
+                draw_paint_job::<8>(
                     self.simd_level,
                     &self.textures,
                     direct_draw_buffer,
@@ -784,7 +789,7 @@ impl EguiSoftwareRenderInner {
         cropped_min: Vec2,
         cropped_max: Vec2,
         _clip_rect: egui::Rect,
-        px_mesh: Mesh,
+        px_mesh: PaintJob,
     ) -> TiledCachedPrimitive {
         let (width, height) = (prim.rect.width(), prim.rect.height());
         let mut prim = TiledCachedPrimitive {
@@ -810,7 +815,7 @@ impl EguiSoftwareRenderInner {
         let render_in_low_precision = width > 4096 || height > 4096;
         if render_in_low_precision {
             // Seems to not be an issue in direct draw? Seems like a bug.
-            draw_egui_mesh::<2>(
+            draw_paint_job::<2>(
                 self.simd_level,
                 &self.textures,
                 &mut buffer_ref,
@@ -823,7 +828,7 @@ impl EguiSoftwareRenderInner {
                 &self.stats,
             );
         } else {
-            draw_egui_mesh::<8>(
+            draw_paint_job::<8>(
                 self.simd_level,
                 &self.textures,
                 &mut buffer_ref,
@@ -846,11 +851,11 @@ impl EguiSoftwareRenderInner {
         buffer_state_flag: BufferStateFlag,
         pixels_per_point: f32,
         prim_idx: u32,
-        paint_job: egui::ClippedPrimitive,
+        paint_job: PaintJob,
         f: F,
     ) -> CacheUpdate<P>
     where
-        F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, Mesh) -> P + Sync + Send,
+        F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, PaintJob) -> P + Sync + Send,
         P: DerefMut<Target = CacheReuse> + Sync + Send,
     {
         let (clip_rect, mesh_min, mesh_max, px_mesh) =
@@ -868,26 +873,51 @@ impl EguiSoftwareRenderInner {
 
             hasher.hash_wrap(cropped_size.x.to_bits());
             hasher.hash_wrap(cropped_size.y.to_bits());
-            hasher.hash_wrap(match px_mesh.texture_id {
-                egui::TextureId::Managed(id) => id as u32,
-                egui::TextureId::User(id) => id as u32 + 9358476,
-            });
-            for ind in &px_mesh.indices {
-                let v = px_mesh.vertices[*ind as usize];
+            for item in &px_mesh.items {
+                match item {
+                    JobItem::Mesh(mesh) => {
+                        hasher.hash_wrap(match mesh.texture_id {
+                            egui::TextureId::Managed(id) => id as u32,
+                            egui::TextureId::User(id) => id as u32 + 9358476,
+                        });
+                        for ind in &mesh.indices {
+                            let v = mesh.vertices[*ind as usize];
 
-                // Tried to do this to avoid full redraws when moving a window but it was resulting in some
-                // meshes to be matches incorrectly in the ui gradient portion of the egui color test:
-                //let pos = v.pos - cropped_min;
+                            // Tried to do this to avoid full redraws when moving a window but it was resulting in some
+                            // meshes to be matches incorrectly in the ui gradient portion of the egui color test:
+                            //let pos = v.pos - cropped_min;
 
-                // It's much faster to not wrap for every field. General ordering should be sufficiently preserved.
-                hasher.hash(v.pos.x.to_bits());
-                hasher.hash(v.pos.y.to_bits());
-                hasher.hash(v.uv.x.to_bits());
-                hasher.hash(v.uv.y.to_bits());
-                hasher.hash(u32::from_le_bytes(v.color.to_array()));
-                hasher.fnv_wrap();
+                            // It's much faster to not wrap for every field. General ordering should be sufficiently
+                            // preserved.
+                            hasher.hash(v.pos.x.to_bits());
+                            hasher.hash(v.pos.y.to_bits());
+                            hasher.hash(v.uv.x.to_bits());
+                            hasher.hash(v.uv.y.to_bits());
+                            hasher.hash(u32::from_le_bytes(v.color.to_array()));
+                            hasher.fnv_wrap();
+                        }
+                        hasher.hash_wrap(mesh.indices.len() as u32);
+                    }
+                    JobItem::FillRect(fill) => {
+                        let cr = fill.corner_radius;
+                        for f in [
+                            fill.rect.min.x,
+                            fill.rect.min.y,
+                            fill.rect.max.x,
+                            fill.rect.max.y,
+                            cr.nw,
+                            cr.ne,
+                            cr.sw,
+                            cr.se,
+                            fill.feathering,
+                        ] {
+                            hasher.hash(f.to_bits());
+                        }
+                        hasher.hash(u32::from_le_bytes(fill.color.to_array()));
+                        hasher.fnv_wrap();
+                    }
+                }
             }
-            hasher.hash_wrap(px_mesh.indices.len() as u32);
             hasher.finalize()
         };
 
@@ -943,74 +973,69 @@ impl EguiSoftwareRenderInner {
     fn prim_prepare_px_mesh(
         &self,
         pixels_per_point: f32,
-        egui::ClippedPrimitive {
-            clip_rect,
-            primitive,
-        }: egui::ClippedPrimitive,
-    ) -> Option<(egui::Rect, Vec2, Vec2, Mesh)> {
-        let input_mesh = match primitive {
-            egui::epaint::Primitive::Mesh(input_mesh) => input_mesh,
-            egui::epaint::Primitive::Callback(_) => {
-                #[cfg(feature = "log")]
-                log::error!("egui::epaint::Primitive::Callback(PaintCallback) not supported");
-                return None;
-            }
-        };
-        if input_mesh.vertices.is_empty() || input_mesh.indices.is_empty() {
+        mut job: PaintJob,
+    ) -> Option<(egui::Rect, Vec2, Vec2, PaintJob)> {
+        job.items.retain(|item| match item {
+            JobItem::Mesh(mesh) => !mesh.vertices.is_empty() && !mesh.indices.is_empty(),
+            JobItem::FillRect(_) => true,
+        });
+        if job.items.is_empty() {
             return None;
         }
-        // Rasterizers round this to whole pixels, which matches the GPU scissor rect of egui_wgpu
-        let clip_rect = egui::Rect {
-            min: clip_rect.min * pixels_per_point,
-            max: clip_rect.max * pixels_per_point,
-        };
+        // Rasterizers round the clip rect to whole pixels, which matches the GPU scissor rect of egui_wgpu
+        job.scale_to_pixels(pixels_per_point, |color| match self.output_field_order {
+            ColorFieldOrder::Rgba => color, // egui uses rgba
+            ColorFieldOrder::Bgra => {
+                let d = swizzle_rgba_bgra(color.to_array());
+                Color32::from_rgba_premultiplied(d[0], d[1], d[2], d[3])
+            }
+        });
+
         let mut mesh_min = egui::Vec2::splat(f32::MAX);
         let mut mesh_max = egui::Vec2::splat(-f32::MAX);
+        for item in &mut job.items {
+            match item {
+                JobItem::Mesh(px_mesh) => {
+                    for v in &px_mesh.vertices {
+                        mesh_min = mesh_min.min(v.pos.to_vec2());
+                        mesh_max = mesh_max.max(v.pos.to_vec2());
+                    }
 
-        let mut px_mesh = input_mesh;
-
-        for v in px_mesh.vertices.iter_mut() {
-            v.pos *= pixels_per_point;
-
-            match self.output_field_order {
-                ColorFieldOrder::Rgba => (), // egui uses rgba
-                ColorFieldOrder::Bgra => {
-                    let d = swizzle_rgba_bgra(v.color.to_array());
-                    v.color = Color32::from_rgba_premultiplied(d[0], d[1], d[2], d[3]);
+                    // Make all the tris face forward (ccw) to simplify rasterization.
+                    // TODO perf: could store the area so it's not recomputed later.
+                    for i in (0..px_mesh.indices.len()).step_by(3) {
+                        let i0 = px_mesh.indices[i] as usize;
+                        let i1 = px_mesh.indices[i + 1] as usize;
+                        let i2 = px_mesh.indices[i + 2] as usize;
+                        let v0 = px_mesh.vertices[i0];
+                        let v1 = px_mesh.vertices[i1];
+                        let v2 = px_mesh.vertices[i2];
+                        let area = egui_orient2df(&v0.pos, &v1.pos, &v2.pos);
+                        if area < 0.0 {
+                            px_mesh.indices.swap(i + 1, i + 2);
+                        }
+                    }
+                }
+                JobItem::FillRect(fill) => {
+                    let bounds = fill.bounds();
+                    mesh_min = mesh_min.min(bounds.min.to_vec2());
+                    mesh_max = mesh_max.max(bounds.max.to_vec2());
                 }
             }
-
-            mesh_min = mesh_min.min(v.pos.to_vec2());
-            mesh_max = mesh_max.max(v.pos.to_vec2());
         }
 
-        // Make all the tris face forward (ccw) to simplify rasterization.
-        // TODO perf: could store the area so it's not recomputed later.
-        for i in (0..px_mesh.indices.len()).step_by(3) {
-            let i0 = px_mesh.indices[i] as usize;
-            let i1 = px_mesh.indices[i + 1] as usize;
-            let i2 = px_mesh.indices[i + 2] as usize;
-            let v0 = px_mesh.vertices[i0];
-            let v1 = px_mesh.vertices[i1];
-            let v2 = px_mesh.vertices[i2];
-            let area = egui_orient2df(&v0.pos, &v1.pos, &v2.pos);
-            if area < 0.0 {
-                px_mesh.indices.swap(i + 1, i + 2);
-            }
-        }
-
-        Some((clip_rect, mesh_min, mesh_max, px_mesh))
+        Some((job.clip_rect, mesh_min, mesh_max, job))
     }
 
     fn render_prims_to_cache<F, P>(
         &self,
         cached_primitives: &mut HashMap<u32, P>,
         buffer_state_flag: BufferStateFlag,
-        paint_jobs: Vec<egui::ClippedPrimitive>,
+        paint_jobs: Vec<PaintJob>,
         pixels_per_point: f32,
         f: F,
     ) where
-        F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, Mesh) -> P + Sync + Send,
+        F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, PaintJob) -> P + Sync + Send,
         P: DerefMut<Target = CacheReuse> + Sync + Send,
     {
         #[cfg(feature = "raster_stats")]
@@ -1080,7 +1105,7 @@ impl EguiSoftwareRenderInner {
             let (width, height) = (prim.rect.width(), prim.rect.height());
             let render_in_low_precision = width > 4096 || height > 4096;
             if render_in_low_precision {
-                draw_egui_mesh::<2>(
+                draw_paint_job::<2>(
                     self.simd_level,
                     &self.textures,
                     direct_draw_buffer,
@@ -1093,7 +1118,7 @@ impl EguiSoftwareRenderInner {
                     &self.stats,
                 );
             } else {
-                draw_egui_mesh::<8>(
+                draw_paint_job::<8>(
                     self.simd_level,
                     &self.textures,
                     direct_draw_buffer,
@@ -1559,7 +1584,7 @@ impl CacheReuse {
 /// A region of cached mesh data that corresponds to a ClippedPrimitive.
 struct MeshCachedPrimitive {
     inner: CacheReuse,
-    px_mesh: Mesh,
+    px_mesh: PaintJob,
     clip_rect: egui::Rect,
 }
 

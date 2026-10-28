@@ -3,12 +3,14 @@
 use crate::{
     BufferMutRef, EguiTexture,
     color::{u8x4_to_vec4, unorm_mult4x4_simd},
+    job::{JobItem, PaintJob},
     math::{
         i64vec2::{I64Vec2, i64vec2},
         vec4::Vec4,
     },
     raster::{
         fan::{ConvexFan, draw_convex_fan},
+        fill_rect::draw_fill_rect,
         rect::draw_rect,
         tri::draw_tri,
     },
@@ -16,6 +18,38 @@ use crate::{
 use ahash::HashMap;
 use egui::{Pos2, Vec2, epaint::Vertex, vec2};
 use fearless_simd::{Level, Simd};
+
+/// Draws the items of a paint job in order.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_paint_job<const SUBPIX_BITS: i32>(
+    level: Level,
+    textures: &HashMap<egui::TextureId, EguiTexture>,
+    buffer: &mut BufferMutRef,
+    clip_rect: &egui::Rect,
+    job: &PaintJob,
+    vert_offset: Vec2,
+    allow_raster_opt: bool,
+    convert_tris_to_rects: bool,
+    #[cfg(all(feature = "raster_stats", not(feature = "rayon")))] stats: &crate::stats::RenderStats,
+) {
+    for item in &job.items {
+        match item {
+            JobItem::Mesh(mesh) => draw_egui_mesh::<SUBPIX_BITS>(
+                level,
+                textures,
+                buffer,
+                clip_rect,
+                mesh,
+                vert_offset,
+                allow_raster_opt,
+                convert_tris_to_rects,
+                #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
+                stats,
+            ),
+            JobItem::FillRect(fill) => draw_fill_rect(level, buffer, clip_rect, fill, vert_offset),
+        }
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_egui_mesh<const SUBPIX_BITS: i32>(
