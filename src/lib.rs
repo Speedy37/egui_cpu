@@ -1075,25 +1075,33 @@ impl EguiSoftwareRenderInner {
         #[cfg(feature = "raster_stats")]
         let start = std::time::Instant::now();
 
-        // Render paint jobs in parallel
+        let prepare = |(prim_idx, paint_job): (usize, PaintJob)| {
+            self.prim_prepare_update(
+                cached_primitives,
+                buffer_state_flag,
+                pixels_per_point,
+                prim_idx as u32,
+                paint_job,
+                &f,
+            )
+        };
+
+        // Render paint jobs in parallel. The mesh caches only hash and scale them: too little work to share, waking
+        // the threads costs more.
         #[cfg(feature = "rayon")]
-        let iter = paint_jobs.into_par_iter().enumerate();
+        let updates: Vec<CacheUpdate<P>> = if self.caching == SoftwareRenderCaching::BlendTiled {
+            paint_jobs
+                .into_par_iter()
+                .enumerate()
+                .map(prepare)
+                .collect()
+        } else {
+            paint_jobs.into_iter().enumerate().map(prepare).collect()
+        };
 
         #[cfg(not(feature = "rayon"))]
-        let iter = paint_jobs.into_iter().enumerate();
-
-        let updates: Vec<CacheUpdate<P>> = iter
-            .map(|(prim_idx, paint_job)| {
-                self.prim_prepare_update(
-                    cached_primitives,
-                    buffer_state_flag,
-                    pixels_per_point,
-                    prim_idx as u32,
-                    paint_job,
-                    &f,
-                )
-            })
-            .collect::<Vec<_>>();
+        let updates: Vec<CacheUpdate<P>> =
+            paint_jobs.into_iter().enumerate().map(prepare).collect();
 
         updates.into_iter().for_each(|update| match update {
             CacheUpdate::CacheReuse(hash, cache_reuse) => {
