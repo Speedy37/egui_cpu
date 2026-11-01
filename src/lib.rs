@@ -616,6 +616,10 @@ impl EguiSoftwareRender {
         {
             self.inner.stats = Default::default();
         }
+        // A frame prepared but not drawn, having no damage.
+        if let Some(prepared) = self.prepared.take() {
+            self.inner.free_textures(&prepared.freed_textures);
+        }
         assert!(width > 0);
         assert!(height > 0);
         assert!(pixels_per_point > 0.0);

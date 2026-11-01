@@ -1,13 +1,13 @@
 #[cfg(feature = "raster_stats")]
 use crate::stats::RenderStats;
 use crate::{
-    BufferMutRef, BufferStates, ColorFieldOrder, EguiSoftwareRender, SoftwareRenderCaching,
+    BufferMutRef, BufferState, ColorFieldOrder, DirtyRect, EguiSoftwareRender,
+    SoftwareRenderCaching,
 };
 use egui::{
     Context, CursorGrab, IconData, Pos2, SystemTheme, Vec2, ViewportBuilder, ViewportCommand,
     WindowLevel, X11WindowType,
 };
-use softbuffer::SoftBufferError;
 use std::boxed::Box;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -21,16 +21,15 @@ use std::time::{Duration, Instant};
 use std::vec::Vec;
 use winit::application::ApplicationHandler;
 use winit::event::{Event, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{CursorGrabMode, Fullscreen, Icon, Theme, Window, WindowButtons, WindowId};
 
 /// Errors that can occur when using the egui software backend with winit.
 #[derive(Debug)]
 pub enum SoftwareBackendAppError {
-    /// A softbuffer error has occurred.
-    /// The softbuffer crate is used to manage the pixel buffer of the window.
-    SoftBuffer {
-        soft_buffer_error: Box<dyn Error>,
+    /// The pixel buffer of the window, managed by [`pixel_surface`], failed.
+    Surface {
+        error: pixel_surface::Error,
         function: &'static str,
     },
 
@@ -50,7 +49,7 @@ pub enum SoftwareBackendAppError {
 impl Display for SoftwareBackendAppError {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
-            SoftwareBackendAppError::SoftBuffer { function, .. } => {
+            SoftwareBackendAppError::Surface { function, .. } => {
                 f.write_str("error calling ")?;
                 f.write_str(function)
             }
@@ -71,19 +70,17 @@ impl Error for SoftwareBackendAppError {
             SoftwareBackendAppError::SuppressedEventLoop { suppressed, .. } => {
                 Some(suppressed as &dyn Error)
             }
+            SoftwareBackendAppError::Surface { error, .. } => Some(error),
             _ => None,
         }
     }
 }
 
 impl SoftwareBackendAppError {
-    fn soft_buffer(
+    fn surface(
         function: &'static str,
-    ) -> impl FnOnce(SoftBufferError) -> SoftwareBackendAppError {
-        move |error| Self::SoftBuffer {
-            soft_buffer_error: Box::new(error),
-            function,
-        }
+    ) -> impl FnOnce(pixel_surface::Error) -> SoftwareBackendAppError {
+        move |error| Self::Surface { error, function }
     }
 }
 
@@ -114,7 +111,6 @@ struct ConfiguredAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiAp
     // If the fields are dropped in the wrong order. Other platforms are not affected by drop order.
     // Fields of a struct are dropped in declaration order. https://doc.rust-lang.org/reference/destructors.html
     egui_context: Context,
-    softbuffer_context: softbuffer::Context<OwnedDisplayHandle>,
     /////////////////// END OF DANGER ZONE//////////////////////////////////////
     config: SoftwareBackendAppConfiguration,
     renderer: EguiSoftwareRender,
@@ -127,7 +123,6 @@ struct WindowInitializedAppState<EguiApp: App, EguiAppFactory: FnMut(Context) ->
     // If the fields are dropped in the wrong order. Other platforms are not affected by drop order.
     // Fields of a struct are dropped in declaration order. https://doc.rust-lang.org/reference/destructors.html
     egui_context: Context,
-    softbuffer_context: softbuffer::Context<OwnedDisplayHandle>,
     window: Rc<Window>,
     /////////////////// END OF DANGER ZONE//////////////////////////////////////
     config: SoftwareBackendAppConfiguration,
@@ -141,16 +136,16 @@ struct RunningEguiAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiA
     // If the fields are dropped in the wrong order. Other platforms are not affected by drop order.
     // Fields of a struct are dropped in declaration order. https://doc.rust-lang.org/reference/destructors.html
     egui_context: Context,
-    surface: softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>,
+    surface: pixel_surface::Surface<Rc<Window>>,
     egui_winit: egui_winit::State,
     window: Rc<Window>,
     /////////////////// END OF DANGER ZONE//////////////////////////////////////
     config: SoftwareBackendAppConfiguration,
     last_frame_time: Option<Duration>,
-    buffer_states: BufferStates,
+    /// The size of the last frame, which redraws everything when it changes.
+    surface_size: Option<(u32, u32)>,
     renderer: EguiSoftwareRender,
     egui_app_factory: EguiAppFactory,
-    softbuffer_context: softbuffer::Context<OwnedDisplayHandle>,
     egui_app: EguiApp,
     fullscreen: bool,
     visible: bool,
@@ -198,7 +193,6 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             renderer: self.renderer,
             egui_context: self.egui_context,
             egui_app_factory: self.egui_app_factory,
-            softbuffer_context: self.softbuffer_context,
             window,
         })
     }
@@ -210,10 +204,26 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
     pub(crate) fn create_surface(
         mut self,
     ) -> Result<RunningEguiAppState<EguiApp, EguiAppFactory>, SoftwareBackendAppError> {
-        let surface = softbuffer::Surface::new(&self.softbuffer_context, self.window.clone())
-            .map_err(SoftwareBackendAppError::soft_buffer(
-                "softbuffer::Surface::new",
-            ))?;
+        let alpha = if self.config.viewport_builder.transparent.unwrap_or(false) {
+            pixel_surface::Alpha::Premultiplied
+        } else {
+            pixel_surface::Alpha::Opaque
+        };
+        let surface = match pixel_surface::Surface::new(self.window.clone(), alpha) {
+            // The window can't be transparent, a X11 one without a 32 bits visual for example.
+            Err(pixel_surface::Error::UnsupportedAlpha) => {
+                pixel_surface::Surface::new(self.window.clone(), pixel_surface::Alpha::Opaque)
+            }
+            surface => surface,
+        }
+        .map_err(SoftwareBackendAppError::surface(
+            "pixel_surface::Surface::new",
+        ))?;
+        debug_assert_eq!(
+            surface.format(),
+            NATIVE_FORMAT.1,
+            "the renderer writes the native format"
+        );
 
         let egui_winit = egui_winit::State::new(
             self.egui_context.clone(),
@@ -233,9 +243,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             renderer: self.renderer,
             egui_context: self.egui_context,
             egui_app_factory: self.egui_app_factory,
-            softbuffer_context: self.softbuffer_context,
             window: self.window,
-            buffer_states: BufferStates::new(),
+            surface_size: None,
             surface,
             egui_winit,
             egui_app,
@@ -254,14 +263,12 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
     pub(crate) fn new(
         config: SoftwareBackendAppConfiguration,
         renderer: EguiSoftwareRender,
-        softbuffer_context: softbuffer::Context<OwnedDisplayHandle>,
         egui_app_factory: EguiAppFactory,
         egui_context: Context,
     ) -> Self {
         Self::Configured(ConfiguredAppState {
             config,
             renderer,
-            softbuffer_context,
             egui_context,
             egui_app_factory,
         })
@@ -425,7 +432,6 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             renderer: self.renderer,
             egui_context: self.egui_context,
             egui_app_factory: self.egui_app_factory,
-            softbuffer_context: self.softbuffer_context,
             window: self.window,
         }
     }
@@ -460,8 +466,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                 let width = NonZeroU32::new(size.width).unwrap_or(ONE_PIXEL);
                 let height = NonZeroU32::new(size.height).unwrap_or(ONE_PIXEL);
 
-                self.surface.resize(width, height).map_err(
-                    SoftwareBackendAppError::soft_buffer("softbuffer::Surface::resize"),
+                self.surface.resize(width.get(), height.get()).map_err(
+                    SoftwareBackendAppError::surface("pixel_surface::Surface::resize"),
                 )?;
 
                 let mut raw_input = self.egui_winit.take_egui_input(self.window.deref());
@@ -701,26 +707,17 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                 self.egui_winit
                     .handle_platform_output(self.window.deref(), full_output.platform_output);
 
-                let mut buffer =
-                    self.surface
-                        .buffer_mut()
-                        .map_err(SoftwareBackendAppError::soft_buffer(
-                            "softbuffer::Surface::buffer_mut",
-                        ))?;
-                let age = buffer.age();
-                let buffer_ref = &mut BufferMutRef::new(
-                    zerocopy::transmute_mut!(&mut buffer[..]),
-                    width.get(),
-                    height.get(),
-                );
-                let buffer_state = self.buffer_states.next(age, buffer_ref.data.len());
-                if buffer_state.is_new_zeroed() {
-                    // age == 0 || resized
-                    buffer_ref.data.fill(Default::default());
-                }
-
-                let dirty_rect = self.renderer.render(
-                    buffer_ref,
+                let (width, height) = (width.get(), height.get());
+                let buffer_state = if self.surface_size == Some((width, height)) {
+                    BufferState::Buffer1Incremental
+                } else {
+                    self.surface_size = Some((width, height));
+                    BufferState::Buffer1Zeroed
+                };
+                // The damage of the frame, without the buffer which some platforms only hand out knowing it.
+                let damage = self.renderer.prepare(
+                    width,
+                    height,
                     buffer_state,
                     &self.egui_context,
                     full_output.shapes,
@@ -728,22 +725,45 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     full_output.pixels_per_point,
                 );
 
-                #[cfg(feature = "raster_stats")]
-                let present_start = std::time::Instant::now();
-                if !dirty_rect.is_empty() {
-                    let dirty_rect = softbuffer::Rect {
-                        x: dirty_rect.min_x,
-                        y: dirty_rect.min_y,
-                        width: NonZeroU32::new(dirty_rect.width()).expect("non zero rect"),
-                        height: NonZeroU32::new(dirty_rect.height()).expect("non zero rect"),
-                    };
-                    buffer.present_with_damage(&[dirty_rect]).map_err(
-                        SoftwareBackendAppError::soft_buffer("softbuffer::Buffer::present"),
+                if !damage.is_empty() {
+                    let damage = pixel_surface::Rect::new(
+                        damage.min_x,
+                        damage.min_y,
+                        damage.width(),
+                        damage.height(),
+                    );
+                    let mut frame = self.surface.begin(Some(damage)).map_err(
+                        SoftwareBackendAppError::surface("pixel_surface::Surface::begin"),
                     )?;
-                }
-                #[cfg(feature = "raster_stats")]
-                {
-                    self.renderer.stats().winit_present.mark(present_start);
+                    // The damage, and what changed since this buffer was last shown.
+                    let redraw = frame.redraw();
+                    let stride = frame.stride();
+                    self.renderer.draw(
+                        &mut BufferMutRef::with_stride(
+                            zerocopy::transmute_mut!(frame.pixels_mut()),
+                            width,
+                            height,
+                            stride,
+                        ),
+                        DirtyRect {
+                            min_x: redraw.x,
+                            min_y: redraw.y,
+                            max_x: redraw.right(),
+                            max_y: redraw.bottom(),
+                        },
+                    );
+
+                    #[cfg(feature = "raster_stats")]
+                    let present_start = std::time::Instant::now();
+                    frame
+                        .present_damage(damage)
+                        .map_err(SoftwareBackendAppError::surface(
+                            "pixel_surface::Frame::present",
+                        ))?;
+                    #[cfg(feature = "raster_stats")]
+                    {
+                        self.renderer.stats().winit_present.mark(present_start);
+                    }
                 }
 
                 self.last_frame_time = Some(start.elapsed());
@@ -1111,12 +1131,20 @@ impl Default for SoftwareBackendAppConfiguration {
 
 const ONE_PIXEL: NonZeroU32 = NonZeroU32::new(1).unwrap();
 
+/// The pixel format of the window buffers, the renderer writing it without conversion.
+#[cfg(not(target_os = "android"))]
+const NATIVE_FORMAT: (ColorFieldOrder, pixel_surface::Format) =
+    (ColorFieldOrder::Bgra, pixel_surface::Format::Bgra8);
+#[cfg(target_os = "android")]
+const NATIVE_FORMAT: (ColorFieldOrder, pixel_surface::Format) =
+    (ColorFieldOrder::Rgba, pixel_surface::Format::Rgba8);
+
 /// Starts the app.
 pub fn run_app_with_software_backend<T: App>(
     settings: SoftwareBackendAppConfiguration,
     egui_app_factory: impl FnMut(Context) -> T,
 ) -> Result<(), SoftwareBackendAppError> {
-    let egui_software_render = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+    let egui_software_render = EguiSoftwareRender::new(NATIVE_FORMAT.0)
         .with_allow_raster_opt(settings.allow_raster_opt)
         .with_convert_tris_to_rects(settings.convert_tris_to_rects)
         .with_caching(settings.caching);
@@ -1124,10 +1152,6 @@ pub fn run_app_with_software_backend<T: App>(
     let event_loop: EventLoop<UserEvent> = EventLoop::with_user_event()
         .build()
         .map_err(|e| SoftwareBackendAppError::EventLoop(Box::new(e)))?;
-
-    let softbuffer_context = softbuffer::Context::new(event_loop.owned_display_handle()).map_err(
-        SoftwareBackendAppError::soft_buffer("softbuffer::Context::new"),
-    )?;
 
     let egui_ctx = Context::default();
 
@@ -1147,7 +1171,6 @@ pub fn run_app_with_software_backend<T: App>(
     let mut app = WinitAppStateMachine::new(
         settings.clone(),
         egui_software_render,
-        softbuffer_context,
         egui_app_factory,
         egui_ctx,
     );
