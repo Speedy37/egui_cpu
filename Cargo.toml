@@ -59,7 +59,7 @@ opt-level = 3
 opt-level = 3
 
 [workspace]
-members = ["constify"]
+members = ["constify", "pixel_surface"]
 
 [features]
 default = ["std", "winit"]
