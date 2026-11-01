@@ -12,9 +12,9 @@ use bevy_egui::{
 use egui_demo_lib::DemoWindows;
 use egui_software_backend::{ColorFieldOrder, EguiSoftwareRender};
 
-use crate::softbuffer_plugin::{FrameSurface, SoftBufferPlugin, clear, present};
+use crate::pixel_surface_plugin::{FrameSurface, PixelSurfacePlugin};
 
-pub mod softbuffer_plugin;
+pub mod pixel_surface_plugin;
 
 #[derive(FromArgs)]
 /// `bevy` example
@@ -77,7 +77,7 @@ fn main() {
         .add_systems(EguiPrimaryContextPass, ui_example_system);
 
     if !args.gpu {
-        app.add_plugins(SoftBufferPlugin)
+        app.add_plugins(PixelSurfacePlugin)
             .insert_resource(EguiSoftwareRenderResource(
                 EguiSoftwareRender::new(ColorFieldOrder::Bgra)
                     .with_allow_raster_opt(!args.no_opt)
@@ -86,10 +86,7 @@ fn main() {
             ))
             .add_systems(
                 PostUpdate,
-                egui_render
-                    .after(clear)
-                    .before(present)
-                    .in_set(EguiPostUpdateSet::ProcessOutput),
+                egui_render.in_set(EguiPostUpdateSet::ProcessOutput),
             );
     }
 
@@ -117,18 +114,17 @@ fn egui_render(
     mut contexts: Query<(&mut EguiContext, &mut EguiRenderOutput)>,
     mut surface: NonSendMut<FrameSurface>,
     mut egui_software_render: ResMut<EguiSoftwareRenderResource>,
+    clear_color: Res<ClearColor>,
 ) {
-    let Some(mut frame_buffer) = surface.buffer() else {
-        return;
-    };
-    let mut buffer_ref = frame_buffer.as_mut();
-    for (mut context, render_output) in contexts.iter_mut() {
-        let pixels_per_point = context.get_mut().pixels_per_point();
-        egui_software_render.render(
-            &mut buffer_ref,
-            &render_output.paint_jobs,
-            &render_output.textures_delta,
-            pixels_per_point,
-        );
-    }
+    surface.frame(clear_color.0, |buffer_ref| {
+        for (mut context, render_output) in contexts.iter_mut() {
+            let pixels_per_point = context.get_mut().pixels_per_point();
+            egui_software_render.render(
+                buffer_ref,
+                &render_output.paint_jobs,
+                &render_output.textures_delta,
+                pixels_per_point,
+            );
+        }
+    });
 }

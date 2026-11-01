@@ -3,3 +3,4 @@
 .idea
 
 Cargo.lock
+/examples/bevy_example/target
