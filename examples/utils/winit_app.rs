@@ -1,4 +1,4 @@
-// based on https://github.com/rust-windowing/softbuffer/blob/046de9228d89369151599f3f50dc4b75bd5e522b/examples/utils/winit_app.rs
+// Adapted from the softbuffer examples: https://github.com/rust-windowing/softbuffer/blob/046de9228d89369151599f3f50dc4b75bd5e522b/examples/utils/winit_app.rs
 
 /// Common boilerplate for setting up a winit application.
 use winit::application::ApplicationHandler;

@@ -1,15 +1,14 @@
-// Based on: https://github.com/rust-windowing/softbuffer/blob/046de9228d89369151599f3f50dc4b75bd5e522b/examples/winit.rs
-
 use argh::{FromArgValue, FromArgs};
-use core::num::NonZeroU32;
 use egui_demo_lib::ColorTest;
 use egui_software_backend::{
-    BufferMutRef, ColorFieldOrder, EguiSoftwareRender, SoftwareRenderCaching,
+    BufferMutRef, BufferState, ColorFieldOrder, DirtyRect, EguiSoftwareRender,
+    SoftwareRenderCaching,
 };
+use pixel_surface::{Alpha, Rect, Surface};
 use std::rc::Rc;
 use std::time::Instant;
 use winit::event::{Event, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::Window;
 
 use crate::winit_app::WinitApp;
@@ -44,7 +43,9 @@ struct Args {
 }
 
 struct AppState {
-    surface: softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>,
+    surface: Surface<Rc<Window>>,
+    /// The size of the last frame, which redraws everything when it changes.
+    size: Option<(u32, u32)>,
     egui_ctx: egui::Context,
     egui_winit: egui_winit::State,
 }
@@ -60,15 +61,17 @@ fn main() {
         Some(CachingArg::Mesh) => SoftwareRenderCaching::Mesh,
         Some(CachingArg::Direct) => SoftwareRenderCaching::Direct,
     };
-    let mut egui_software_render = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+    let color_order = if cfg!(target_os = "android") {
+        ColorFieldOrder::Rgba
+    } else {
+        ColorFieldOrder::Bgra
+    };
+    let mut egui_software_render = EguiSoftwareRender::new(color_order)
         .with_allow_raster_opt(!args.no_opt)
         .with_convert_tris_to_rects(!args.no_rect)
         .with_caching(caching);
-    let mut buffer_states = egui_software_backend::BufferStates::new();
 
     let event_loop: EventLoop<()> = EventLoop::new().unwrap();
-
-    let softbuffer_context = softbuffer::Context::new(event_loop.owned_display_handle()).unwrap();
 
     let mut frame_times = Vec::new();
     let mut last_frame_time = Instant::now();
@@ -83,7 +86,7 @@ fn main() {
             Rc::new(window.unwrap())
         },
         |_elwt, window: &mut Rc<Window>| {
-            let surface = softbuffer::Surface::new(&softbuffer_context, window.clone()).unwrap();
+            let surface = Surface::new(window.clone(), Alpha::Opaque).unwrap();
             let egui_ctx = egui::Context::default();
             let egui_winit = egui_winit::State::new(
                 egui_ctx.clone(),
@@ -96,6 +99,7 @@ fn main() {
 
             AppState {
                 surface,
+                size: None,
                 egui_ctx,
                 egui_winit,
             }
@@ -136,12 +140,7 @@ fn main() {
                         let size = window.inner_size();
                         (size.width.max(1), size.height.max(1))
                     };
-                    app.surface
-                        .resize(
-                            NonZeroU32::new(width).unwrap(),
-                            NonZeroU32::new(height).unwrap(),
-                        )
-                        .unwrap();
+                    app.surface.resize(width, height).unwrap();
 
                     let raw_input = app.egui_winit.take_egui_input(window);
 
@@ -161,35 +160,43 @@ fn main() {
                         });
                     });
 
-                    let mut buffer = app.surface.buffer_mut().unwrap();
-                    let age = buffer.age();
-                    let buffer_ref = &mut BufferMutRef::new(
-                        zerocopy::transmute_mut!(&mut buffer[..]),
+                    let buffer_state = if app.size == Some((width, height)) {
+                        BufferState::Buffer1Incremental
+                    } else {
+                        app.size = Some((width, height));
+                        BufferState::Buffer1Zeroed
+                    };
+                    // The damage must be known to get a buffer.
+                    let damage = egui_software_render.prepare(
                         width,
                         height,
-                    );
-                    let buffer_state = buffer_states.next(age, buffer_ref.data.len());
-                    if buffer_state.is_new_zeroed() {
-                        // age == 0 || resized
-                        buffer_ref.data.fill(Default::default());
-                    }
-
-                    let dirty_rect = egui_software_render.render(
-                        buffer_ref,
                         buffer_state,
                         &app.egui_ctx,
                         full_output.shapes,
                         &mut full_output.textures_delta,
                         full_output.pixels_per_point,
                     );
-                    if !dirty_rect.is_empty() {
-                        let dirty_rect = softbuffer::Rect {
-                            x: dirty_rect.min_x,
-                            y: dirty_rect.min_y,
-                            width: NonZeroU32::new(dirty_rect.width()).expect("non zero rect"),
-                            height: NonZeroU32::new(dirty_rect.height()).expect("non zero rect"),
-                        };
-                        buffer.present_with_damage(&[dirty_rect]).unwrap();
+                    if !damage.is_empty() {
+                        let damage =
+                            Rect::new(damage.min_x, damage.min_y, damage.width(), damage.height());
+                        let mut frame = app.surface.begin(Some(damage)).unwrap();
+                        let redraw = frame.redraw();
+                        let stride = frame.stride();
+                        egui_software_render.draw(
+                            &mut BufferMutRef::with_stride(
+                                zerocopy::transmute_mut!(frame.pixels_mut()),
+                                width,
+                                height,
+                                stride,
+                            ),
+                            DirtyRect {
+                                min_x: redraw.x,
+                                min_y: redraw.y,
+                                max_x: redraw.right(),
+                                max_y: redraw.bottom(),
+                            },
+                        );
+                        frame.present_damage(damage).unwrap();
                     }
 
                     let now = Instant::now();

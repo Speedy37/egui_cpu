@@ -7,7 +7,7 @@ homepage = "https://github.com/DGriffin91/egui_software_backend"
 repository = "https://github.com/DGriffin91/egui_software_backend"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-keywords = ["egui", "raster", "software", "render", "softbuffer"]
+keywords = ["egui", "raster", "software", "render", "cpu"]
 
 [dependencies]
 egui = { version = "0.37", default-features = false }
@@ -41,7 +41,7 @@ epaint = { version = "0.37", features = ["color_fonts"] }
 criterion = "0.8"
 fearless_simd = { version = "1.1.0", default-features = false, features = ["std"] }
 
-softbuffer = { version = "0.4" } 
+pixel_surface = { path = "pixel_surface", version = "0.0.1" }
 image = { version = "0.25", features = ["jpeg", "png"] }
 winit = { version = "0.30" }
 bytemuck = { version = "1.23" }
