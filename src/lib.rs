@@ -91,7 +91,7 @@ use fearless_simd::Level;
 
 use crate::{
     color::{egui_blend_u8_slice_simd, swizzle_rgba_bgra},
-    dirty_rect::{ComputeTiledDirtyRects, DirtyRect},
+    dirty_rect::ComputeTiledDirtyRects,
     egui_texture::EguiTexture,
     hash::Hash32,
     job::{JobItem, PaintJob},
@@ -116,6 +116,7 @@ mod winit;
 
 #[cfg(feature = "research")]
 pub use color::research;
+pub use dirty_rect::DirtyRect;
 
 #[cfg(feature = "winit")]
 pub use winit::{
@@ -328,6 +329,9 @@ pub struct EguiSoftwareRender {
     dirtycached_primitives: HashMap<u32, MeshCachedPrimitive>,
     /// Internal single buffering for [`BufferState::AlwaysBlit`] or [`BufferState::AlwaysBlend`]
     canvas: Vec<[u8; 4]>,
+    /// The paint jobs of [`SoftwareRenderCaching::Direct`], between `prepare` and `draw`.
+    direct_jobs: Vec<PaintJob>,
+    prepared: Option<Prepared>,
     inner: EguiSoftwareRenderInner,
 }
 
@@ -340,6 +344,8 @@ impl EguiSoftwareRender {
             tiledcached_primitives: Default::default(),
             dirtycached_primitives: Default::default(),
             canvas: Vec::new(),
+            direct_jobs: Vec::new(),
+            prepared: None,
             inner: EguiSoftwareRenderInner {
                 textures: Default::default(),
                 tiles_dim: Default::default(),
@@ -462,11 +468,6 @@ impl EguiSoftwareRender {
         textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> DirtyRect {
-        #[cfg(feature = "raster_stats")]
-        {
-            self.inner.stats = Default::default();
-        }
-
         let use_internal_buffer = matches!(
             buffer_state,
             BufferState::AlwaysBlend | BufferState::AlwaysBlit
@@ -489,56 +490,42 @@ impl EguiSoftwareRender {
         };
         let render_buffer = &mut BufferMutRef {
             data: render_data,
+            // The internal canvas has no padding.
+            stride: if use_internal_buffer {
+                buffer_ref.width
+            } else {
+                buffer_ref.stride
+            },
             ..*buffer_ref
         };
 
-        let dirty_rect = match self.inner.caching {
-            SoftwareRenderCaching::Direct => {
-                self.inner.render_direct(
-                    render_buffer,
-                    buffer_state,
-                    paint_jobs,
-                    textures_delta,
-                    pixels_per_point,
-                );
-                DirtyRect {
-                    min_x: 0,
-                    min_y: 0,
-                    max_x: render_buffer.width,
-                    max_y: render_buffer.height,
-                }
-            }
-            SoftwareRenderCaching::MeshTiled | SoftwareRenderCaching::Mesh => self
-                .render_meshmaybetiled(
-                    render_buffer,
-                    buffer_state,
-                    paint_jobs,
-                    textures_delta,
-                    pixels_per_point,
-                ),
-            SoftwareRenderCaching::BlendTiled => self.render_blendtiled(
-                render_buffer,
-                buffer_state,
-                paint_jobs,
-                textures_delta,
-                pixels_per_point,
-            ),
-        };
+        let dirty_rect = self.prepare_impl(
+            render_buffer.width,
+            render_buffer.height,
+            buffer_state,
+            paint_jobs,
+            textures_delta,
+            pixels_per_point,
+        );
+        self.draw_impl(render_buffer, dirty_rect, buffer_state.is_new_zeroed());
 
         if let Some(canvas) = internal_canvas {
-            let src = &canvas;
-            let dst = &mut buffer_ref.data[..src.len()];
-            match buffer_state {
-                BufferState::AlwaysBlit => {
-                    // memcpy
-                    dst.copy_from_slice(src);
+            let width = as_usize(buffer_ref.width);
+            let stride = as_usize(buffer_ref.stride);
+            for (y, src) in canvas.chunks_exact(width).enumerate() {
+                let dst = &mut buffer_ref.data[y * stride..y * stride + width];
+                match buffer_state {
+                    BufferState::AlwaysBlit => {
+                        // memcpy
+                        dst.copy_from_slice(src);
+                    }
+                    BufferState::AlwaysBlend => {
+                        fearless_simd::dispatch!(self.inner.simd_level, simd => egui_blend_u8_slice_simd(
+                            simd, src, dst
+                        ));
+                    }
+                    _ => unreachable!(),
                 }
-                BufferState::AlwaysBlend => {
-                    fearless_simd::dispatch!(self.inner.simd_level, simd => egui_blend_u8_slice_simd(
-                        simd, src, dst
-                    ));
-                }
-                _ => unreachable!(),
             }
 
             self.canvas = canvas;
@@ -548,53 +535,203 @@ impl EguiSoftwareRender {
         dirty_rect
     }
 
-    fn render_blendtiled(
+    /// The first half of [`EguiSoftwareRender::render`], for a buffer that can only be obtained once its damage is
+    /// known: it updates the cache, and returns the rect of the pixels that changed since the previous frame.
+    ///
+    /// [`EguiSoftwareRender::draw`] then draws the frame.
+    ///
+    /// # Arguments
+    /// * `width`, `height` - The size of the buffer that will be drawn.
+    /// * `buffer_state` - A `Buffer*` state: a `Buffer*Zeroed` one redraws everything, after a resize for example.
+    /// * see [`EguiSoftwareRender::render`] for the others.
+    ///
+    /// # Panics
+    /// * `buffer_state` is [`BufferState::AlwaysBlit`] or [`BufferState::AlwaysBlend`]
+    /// * `width`, `height` or `pixels_per_point` non positive
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
         &mut self,
-        buffer_ref: &mut BufferMutRef,
+        width: u32,
+        height: u32,
         buffer_state: BufferState,
-        paint_jobs: Vec<PaintJob>,
-        textures_delta: &egui::TexturesDelta,
+        ctx: &egui::Context,
+        shapes: Vec<egui::epaint::ClippedShape>,
+        textures_delta: &mut egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> DirtyRect {
-        self.inner.render_tiled_impl(
-            &mut self.tiledcached_primitives,
-            buffer_ref,
+        assert!(
+            !matches!(
+                buffer_state,
+                BufferState::AlwaysBlit | BufferState::AlwaysBlend
+            ),
+            "prepare draws in the given buffer, without the internal one"
+        );
+        let paint_jobs = self.inner.tessellate(ctx, shapes, pixels_per_point);
+        let dirty_rect = self.prepare_impl(
+            width,
+            height,
             buffer_state,
             paint_jobs,
             textures_delta,
             pixels_per_point,
-            EguiSoftwareRenderInner::render_prim,
-            EguiSoftwareRenderInner::update_dirty_tiles,
-            EguiSoftwareRenderInner::render_from_tiledcache,
-        )
+        );
+        textures_delta.clear();
+        dirty_rect
     }
-    fn render_meshmaybetiled(
+
+    /// The second half of [`EguiSoftwareRender::render`]: clears and draws the pixels of `redraw` in `buffer_ref`, the
+    /// pixels outside of it being those of the previous frame.
+    ///
+    /// `redraw` contains the rect returned by [`EguiSoftwareRender::prepare`], and is larger for a buffer that missed
+    /// the changes of the frames before (a swap chain buffer older than the last frame).
+    ///
+    /// # Panics
+    /// * [`EguiSoftwareRender::prepare`] was not called before
+    /// * `buffer_ref` is not of the size given to [`EguiSoftwareRender::prepare`]
+    pub fn draw(&mut self, buffer_ref: &mut BufferMutRef, redraw: DirtyRect) {
+        let prepared = self.prepared.as_ref().expect("prepare before draw");
+        let canvas = prepared.canvas;
+        let damage = prepared.damage;
+        let redraw = redraw
+            .intersection(canvas)
+            .unwrap_or(DirtyRect::new_empty());
+        // A zeroed buffer state redraws all the primitives, but only marks the tiles that hold some: the others must
+        // still be cleared.
+        if redraw != damage || prepared.buffer_state.is_new_zeroed() {
+            self.inner.extend_dirty(canvas, damage, redraw);
+        }
+        self.draw_impl(buffer_ref, redraw, false);
+    }
+
+    fn prepare_impl(
         &mut self,
-        buffer_ref: &mut BufferMutRef,
+        width: u32,
+        height: u32,
         buffer_state: BufferState,
         paint_jobs: Vec<PaintJob>,
         textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> DirtyRect {
-        self.inner.render_tiled_impl(
-            &mut self.dirtycached_primitives,
-            buffer_ref,
+        #[cfg(feature = "raster_stats")]
+        {
+            self.inner.stats = Default::default();
+        }
+        assert!(width > 0);
+        assert!(height > 0);
+        assert!(pixels_per_point > 0.0);
+
+        let canvas = DirtyRect {
+            min_x: 0,
+            min_y: 0,
+            max_x: width,
+            max_y: height,
+        };
+        // TODO: need to deal with user textures. Either make the fields of EguiUserTextures pub or need to come up with a replacement.
+        self.inner.set_textures(textures_delta);
+
+        let damage = match self.inner.caching {
+            SoftwareRenderCaching::Direct => {
+                self.direct_jobs = paint_jobs;
+                canvas
+            }
+            SoftwareRenderCaching::MeshTiled | SoftwareRenderCaching::Mesh => {
+                self.inner.prepare_tiled(
+                    &mut self.dirtycached_primitives,
+                    canvas,
+                    buffer_state,
+                    paint_jobs,
+                    pixels_per_point,
+                    |_self, prim, _cropped_min, _cropped_max, clip_rect, px_mesh| {
+                        MeshCachedPrimitive {
+                            inner: prim,
+                            px_mesh,
+                            clip_rect,
+                        }
+                    },
+                    EguiSoftwareRenderInner::update_dirty_rects,
+                )
+            }
+            SoftwareRenderCaching::BlendTiled => self.inner.prepare_tiled(
+                &mut self.tiledcached_primitives,
+                canvas,
+                buffer_state,
+                paint_jobs,
+                pixels_per_point,
+                EguiSoftwareRenderInner::render_prim,
+                EguiSoftwareRenderInner::update_dirty_tiles,
+            ),
+        };
+
+        self.prepared = Some(Prepared {
             buffer_state,
-            paint_jobs,
-            textures_delta,
+            canvas,
+            damage,
+            freed_textures: textures_delta.free.iter().copied().collect(),
             pixels_per_point,
-            |_self, prim, _cropped_min, _cropped_max, clip_rect, px_mesh| MeshCachedPrimitive {
-                inner: prim,
-                px_mesh,
-                clip_rect,
-            },
-            EguiSoftwareRenderInner::update_dirty_rects,
-            EguiSoftwareRenderInner::render_from_meshcache,
-        )
+        });
+        damage
+    }
+
+    fn draw_impl(&mut self, buffer_ref: &mut BufferMutRef, redraw: DirtyRect, is_new_zeroed: bool) {
+        let prepared = self.prepared.take().expect("prepare before draw");
+        assert_eq!(
+            (buffer_ref.width, buffer_ref.height),
+            (prepared.canvas.max_x, prepared.canvas.max_y),
+            "the buffer is of the prepared size"
+        );
+        let flag = prepared.buffer_state.as_flag();
+        if !redraw.is_empty() {
+            match self.inner.caching {
+                SoftwareRenderCaching::Direct => self.inner.render_direct(
+                    buffer_ref,
+                    is_new_zeroed,
+                    core::mem::take(&mut self.direct_jobs),
+                    prepared.pixels_per_point,
+                ),
+                SoftwareRenderCaching::MeshTiled | SoftwareRenderCaching::Mesh => {
+                    self.inner.draw_tiled(
+                        &self.dirtycached_primitives,
+                        buffer_ref,
+                        flag,
+                        redraw,
+                        is_new_zeroed,
+                        EguiSoftwareRenderInner::render_from_meshcache,
+                    );
+                }
+                SoftwareRenderCaching::BlendTiled => self.inner.draw_tiled(
+                    &self.tiledcached_primitives,
+                    buffer_ref,
+                    flag,
+                    redraw,
+                    is_new_zeroed,
+                    EguiSoftwareRenderInner::render_from_tiledcache,
+                ),
+            }
+        }
+        self.direct_jobs.clear();
+        self.inner.free_textures(&prepared.freed_textures);
     }
 }
 
+/// What [`EguiSoftwareRender::prepare`] leaves for [`EguiSoftwareRender::draw`].
+struct Prepared {
+    buffer_state: BufferState,
+    /// The whole buffer.
+    canvas: DirtyRect,
+    /// The pixels that changed since the previous frame.
+    damage: DirtyRect,
+    /// Freed once the frame is drawn, as its shapes may still use them.
+    freed_textures: Vec<egui::TextureId>,
+    pixels_per_point: f32,
+}
+
 impl EguiSoftwareRenderInner {
+    fn free_textures<'a>(&mut self, freed: impl IntoIterator<Item = &'a egui::TextureId>) {
+        for free in freed {
+            self.textures.remove(free);
+        }
+    }
+
     /// Turns the shapes into paint jobs, tessellating those that aren't rasterized natively with the context's
     /// tessellation options.
     fn tessellate(
@@ -617,29 +754,23 @@ impl EguiSoftwareRenderInner {
         paint_jobs
     }
 
+    /// Update the cache with the paint jobs, and return the rect of the pixels that changed since the previous frame.
     #[allow(clippy::too_many_arguments)]
-    fn render_tiled_impl<P, F, U, R>(
+    fn prepare_tiled<P, F, U>(
         &mut self,
         cached_primitives: &mut HashMap<u32, P>,
-        buffer_ref: &mut BufferMutRef,
+        canvas_rect: DirtyRect,
         buffer_state: BufferState,
         paint_jobs: Vec<PaintJob>,
-        textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
         f_render_prims_to_cache: F,
         f_update_dirty_tiles: U,
-        f_render: R,
     ) -> DirtyRect
     where
         P: DerefMut<Target = CacheReuse> + Sync + Send,
         F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, PaintJob) -> P + Sync + Send,
         U: Fn(&mut Self, BufferStateFlag, DirtyRect, &HashMap<u32, P>),
-        R: Fn(&Self, &[&P], &mut BufferMutRef, DirtyRect, bool),
     {
-        assert!(buffer_ref.width > 0);
-        assert!(buffer_ref.height > 0);
-        assert!(pixels_per_point > 0.0);
-
         let buffer_state_flag = buffer_state.as_flag();
         let redraw_everything_this_frame = buffer_state.is_new_zeroed();
         if redraw_everything_this_frame {
@@ -655,12 +786,9 @@ impl EguiSoftwareRenderInner {
         }
 
         self.tiles_dim = [
-            buffer_ref.width.div_ceil(TILE_SIZE),
-            buffer_ref.height.div_ceil(TILE_SIZE),
+            canvas_rect.max_x.div_ceil(TILE_SIZE),
+            canvas_rect.max_y.div_ceil(TILE_SIZE),
         ];
-
-        // TODO: need to deal with user textures. Either make the fields of EguiUserTextures pub or need to come up with a replacement.
-        self.set_textures(textures_delta);
 
         self.render_prims_to_cache(
             cached_primitives,
@@ -670,12 +798,6 @@ impl EguiSoftwareRenderInner {
             f_render_prims_to_cache,
         );
 
-        let canvas_rect = DirtyRect {
-            min_x: 0,
-            min_y: 0,
-            max_x: buffer_ref.width,
-            max_y: buffer_ref.height,
-        };
         let mut dirty_rect =
             self.update_dirty_rect(buffer_state_flag, canvas_rect, cached_primitives);
 
@@ -687,49 +809,83 @@ impl EguiSoftwareRenderInner {
         cached_primitives.retain(|_hash, prim| !prim.seen_this_frame.all_false());
 
         if redraw_everything_this_frame {
-            dirty_rect = DirtyRect {
-                min_x: 0,
-                min_y: 0,
-                max_x: buffer_ref.width,
-                max_y: buffer_ref.height,
-            };
+            dirty_rect = canvas_rect;
         }
-
-        self.free_textures(textures_delta);
-
-        if !dirty_rect.is_empty() {
-            let mut sorted_prim_cache = cached_primitives
-                .values()
-                .filter(|c| c.seen_this_frame.is_true(buffer_state_flag))
-                .collect::<Vec<_>>();
-            sorted_prim_cache.sort_unstable_by_key(|prim| prim.z_order);
-            f_render(
-                self,
-                &sorted_prim_cache,
-                buffer_ref,
-                dirty_rect,
-                buffer_state.is_new_zeroed(),
-            );
-        }
-
         dirty_rect
+    }
+
+    /// Draw the primitives seen this frame in `dirty_rect`.
+    fn draw_tiled<P, R>(
+        &self,
+        cached_primitives: &HashMap<u32, P>,
+        buffer_ref: &mut BufferMutRef,
+        buffer_state_flag: BufferStateFlag,
+        dirty_rect: DirtyRect,
+        is_new_zeroed: bool,
+        f_render: R,
+    ) where
+        P: Deref<Target = CacheReuse>,
+        R: Fn(&Self, &[&P], &mut BufferMutRef, DirtyRect, bool),
+    {
+        let mut sorted_prim_cache = cached_primitives
+            .values()
+            .filter(|c| c.seen_this_frame.is_true(buffer_state_flag))
+            .collect::<Vec<_>>();
+        sorted_prim_cache.sort_unstable_by_key(|prim| prim.z_order);
+        f_render(
+            self,
+            &sorted_prim_cache,
+            buffer_ref,
+            dirty_rect,
+            is_new_zeroed,
+        );
+    }
+
+    /// Mark all of `redraw` dirty, beyond the `damage` of the primitives that changed.
+    fn extend_dirty(&mut self, canvas_rect: DirtyRect, damage: DirtyRect, redraw: DirtyRect) {
+        match self.caching {
+            SoftwareRenderCaching::BlendTiled => {
+                let [tiles_x, tiles_y] = self.tiles_dim;
+                self.dirty_tiles.resize(as_usize(tiles_x * tiles_y), 0);
+                if damage.is_empty() {
+                    // Not updated by `prepare_tiled`.
+                    self.dirty_tiles.fill(0);
+                }
+                if redraw.is_empty() {
+                    return;
+                }
+                for tile_y in
+                    redraw.min_y / TILE_SIZE..redraw.max_y.div_ceil(TILE_SIZE).min(tiles_y)
+                {
+                    for tile_x in
+                        redraw.min_x / TILE_SIZE..redraw.max_x.div_ceil(TILE_SIZE).min(tiles_x)
+                    {
+                        self.dirty_tiles[as_usize(tile_x + tile_y * tiles_x)] |=
+                            Self::DIRTY_TILE_MASK;
+                    }
+                }
+            }
+            SoftwareRenderCaching::MeshTiled => {
+                self.dirty_rects
+                    .set_bboxes(canvas_rect, core::iter::once(redraw));
+            }
+            // They redraw the rect they are given.
+            SoftwareRenderCaching::Mesh | SoftwareRenderCaching::Direct => {}
+        }
     }
 
     /// Render directly into buffer without cache. This is much slower and mainly intended for testing.
     fn render_direct(
         &mut self,
         direct_draw_buffer: &mut BufferMutRef,
-        buffer_state: BufferState,
+        is_new_zeroed: bool,
         paint_jobs: Vec<PaintJob>,
-        textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
     ) {
-        self.set_textures(textures_delta);
-
         #[cfg(feature = "raster_stats")]
         let start = std::time::Instant::now();
 
-        if !buffer_state.is_new_zeroed() {
+        if !is_new_zeroed {
             direct_draw_buffer.data.fill(Default::default()); // CLEAR
         }
 
@@ -779,8 +935,6 @@ impl EguiSoftwareRenderInner {
         {
             self.stats.render_direct.mark(start);
         }
-
-        self.free_textures(textures_delta);
     }
 
     fn render_prim(
@@ -801,6 +955,7 @@ impl EguiSoftwareRenderInner {
             data: &mut prim.buffer,
             width,
             height,
+            stride: width,
             width_extent: width - 1,
             height_extent: height - 1,
         };
@@ -1219,15 +1374,18 @@ impl EguiSoftwareRenderInner {
             let full_height = canvas.height;
 
             let width = canvas.width;
-            let px_per_row_of_tiles = as_usize(width * TILE_SIZE);
+            let stride = canvas.stride;
+            let px_per_row_of_tiles = as_usize(stride * TILE_SIZE);
 
             canvas
                 .data
                 .par_chunks_mut(px_per_row_of_tiles)
                 .enumerate()
                 .for_each(|(tile_row, tile_height_row)| {
-                    let height = tile_height_row.len() as u32 / width; // Might be less than TILE_SIZE
-                    let canvas_tile_row = &mut BufferMutRef::new(tile_height_row, width, height);
+                    // Might be less than TILE_SIZE, the last row possibly ending at `width`
+                    let height = (tile_height_row.len() as u32).div_ceil(stride);
+                    let canvas_tile_row =
+                        &mut BufferMutRef::with_stride(tile_height_row, width, height, stride);
 
                     let dirty_tile_row_start = tile_row * as_usize(self.tiles_dim[0]);
                     let dirty_tile_row_end = dirty_tile_row_start + as_usize(self.tiles_dim[0]);
@@ -1445,12 +1603,6 @@ impl EguiSoftwareRenderInner {
             self.stats.set_textures.mark(start);
         }
     }
-
-    fn free_textures(&mut self, textures_delta: &egui::TexturesDelta) {
-        for free in &textures_delta.free {
-            self.textures.remove(free);
-        }
-    }
 }
 
 /// The best SIMD level of this CPU, or the baseline one without the `std` runtime detection.
@@ -1515,7 +1667,7 @@ fn update_canvas_tile(
         let prim_x_max = (max_x - prim.inner.rect.min_x).min(prim_buf.width);
 
         let get_ranges = |y: u32| -> (Range<usize>, Range<usize>) {
-            let canvas_row_start = (y - canvas_row_offset).min(canvas.height) * canvas.width;
+            let canvas_row_start = (y - canvas_row_offset).min(canvas.height) * canvas.stride;
             let canvas_start = canvas_row_start + min_x;
             let canvas_end = canvas_row_start + max_x;
 
@@ -1721,18 +1873,28 @@ pub struct BufferMutRef<'a> {
     pub data: &'a mut [[u8; 4]],
     pub width: u32,
     pub height: u32,
+    /// The distance between two rows, in pixels, at least `width`.
+    pub stride: u32,
     pub width_extent: u32,
     pub height_extent: u32,
 }
 
 impl<'a> BufferMutRef<'a> {
     pub fn new(data: &'a mut [[u8; 4]], width: u32, height: u32) -> Self {
+        Self::with_stride(data, width, height, width)
+    }
+
+    /// A buffer whose rows are `stride` pixels apart, the last one possibly ending at `width`.
+    pub fn with_stride(data: &'a mut [[u8; 4]], width: u32, height: u32, stride: u32) -> Self {
         assert!(width > 0);
         assert!(height > 0);
+        assert!(stride >= width);
+        assert!(data.len() >= as_usize((height - 1) * stride + width));
         BufferMutRef {
             data,
             width,
             height,
+            stride,
             width_extent: width - 1,
             height_extent: height - 1,
         }
@@ -1740,7 +1902,7 @@ impl<'a> BufferMutRef<'a> {
 
     #[inline(always)]
     pub fn get_range(&self, start: u32, end: u32, y: u32) -> Range<usize> {
-        let row_start = y * self.width;
+        let row_start = y * self.stride;
         let start = as_usize(row_start + start);
         let end = as_usize(row_start + end);
         start..end
@@ -1762,18 +1924,18 @@ impl<'a> BufferMutRef<'a> {
     pub fn get_mut_clamped(&mut self, x: u32, y: u32) -> &mut [u8; 4] {
         let x = x.min(self.width_extent);
         let y = y.min(self.height_extent);
-        &mut self.data[as_usize(x + y * self.width)]
+        &mut self.data[as_usize(x + y * self.stride)]
     }
 
     #[inline(always)]
     pub fn get_mut(&mut self, x: u32, y: u32) -> &mut [u8; 4] {
-        &mut self.data[as_usize(x + y * self.width)]
+        &mut self.data[as_usize(x + y * self.stride)]
     }
 
     #[inline]
     pub fn clear_rect(&mut self, rect: DirtyRect) {
         for y in rect.min_y..rect.max_y {
-            let row_start = y * self.width;
+            let row_start = y * self.stride;
             let start = row_start + rect.min_x;
             let end = row_start + rect.max_x;
             self.data[as_usize(start)..as_usize(end)].fill([0; 4]);
@@ -1829,7 +1991,7 @@ fn draw_rect_border_f32(
 
     // Helper closure: set pixel if inside buffer
     let mut set_pixel = |px: u32, py: u32| {
-        let idx = as_usize(py * buffer_ref.width + px);
+        let idx = as_usize(py * buffer_ref.stride + px);
         buffer_ref.data[idx] = color;
     };
 

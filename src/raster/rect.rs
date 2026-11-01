@@ -133,7 +133,7 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
             let mut uv = min_uv;
             for y in min_y..max_y {
                 uv.x = min_uv.x;
-                let buf_y = y * buffer.width;
+                let buf_y = y * buffer.stride;
                 for x in min_x..max_x {
                     let tex_color = texture.sample_bilinear(simd, uv);
                     let pixel = &mut buffer.data[as_usize(x + buf_y)];

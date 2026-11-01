@@ -96,6 +96,7 @@ impl<'a> FrameBuffer<'a> {
             data: zerocopy::transmute_mut!(&mut self.buffer[..]),
             width: self.width,
             height: self.height,
+            stride: self.width,
             width_extent: self.width_extent,
             height_extent: self.height_extent,
         }

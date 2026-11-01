@@ -191,6 +191,7 @@ mod tests {
                     EguiSoftwareTestRenderMode::SimpleBuffering,
                     EguiSoftwareTestRenderMode::DoubleBuffering,
                     EguiSoftwareTestRenderMode::TripleBuffeing,
+                    EguiSoftwareTestRenderMode::SwapChain,
                 ] {
                     for allow_raster_opt in [false, true] {
                         for convert_tris_to_rects in [false, true] {

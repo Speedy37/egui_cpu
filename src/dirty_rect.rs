@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::TILE_SIZE;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirtyRect {
     pub min_x: u32,
     pub min_y: u32,
