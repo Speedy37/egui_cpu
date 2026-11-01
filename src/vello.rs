@@ -7,6 +7,18 @@
 //!
 //! vello renders premultiplied RGBA only: for a BGRA target, the red and blue of every color and texture are swapped,
 //! which the per channel blending carries to the output.
+//!
+//! Kept as a reference point. Measured with vello_cpu 0.3.0, a frame of `examples/bench_render.rs` from scratch:
+//!
+//! | | 1920x1080 | 3840x2160 at 1.75 |
+//! |---|---|---|
+//! | `Direct`, one thread | 1.4 ms | 4.8 ms |
+//! | vello, one thread | 12.2 ms | 35 ms |
+//! | vello, 8 threads (`vello_cpu_mt`) | 6.2 ms | 10.6 ms |
+//!
+//! About 4000 paths per frame, mostly glyphs: encoding them takes 3.2 ms at 1080p, rasterizing them 5 ms, 13 ms
+//! while the windows fade in. Against the GPU, 0.13 to 0.2% of the pixels of the demo differ at 1 px per point
+//! (`compare_vello_cpu_with_gpu`): anti-aliased edges, and the edges of the shadows, a Gaussian blur in vello.
 
 use alloc::{sync::Arc, vec::Vec};
 
