@@ -110,6 +110,8 @@ pub(crate) mod render;
 pub mod stats;
 #[cfg(feature = "test_render")]
 pub mod test_render;
+#[cfg(feature = "vello_cpu")]
+mod vello;
 
 #[cfg(feature = "winit")]
 mod winit;
@@ -172,6 +174,13 @@ pub enum SoftwareRenderCaching {
     Mesh,
     /// No cache, always redraw the whole frame (slow, for testing mostly)
     Direct,
+    /// Experimental: no cache, the whole frame rasterized by [`vello_cpu`] at every frame.
+    ///
+    /// The shapes are vello paths, anti-aliased by vello instead of egui's feathering. The texts and meshes are
+    /// tessellated by egui without feathering, each quad or triangle filled with its texture and the mean of its
+    /// vertex colors. [`BufferState::AlwaysBlend`] clears the buffer instead of blending over it.
+    #[cfg(feature = "vello_cpu")]
+    VelloCpu,
 }
 
 struct EguiSoftwareRenderInner {
@@ -332,6 +341,11 @@ pub struct EguiSoftwareRender {
     /// The paint jobs of [`SoftwareRenderCaching::Direct`], between `prepare` and `draw`.
     direct_jobs: Vec<PaintJob>,
     prepared: Option<Prepared>,
+    #[cfg(feature = "vello_cpu")]
+    vello: Option<vello::VelloRender>,
+    /// The frame of [`SoftwareRenderCaching::VelloCpu`], between `prepare` and `draw`.
+    #[cfg(feature = "vello_cpu")]
+    vello_frame: Option<(egui::Context, Vec<egui::epaint::ClippedShape>)>,
     inner: EguiSoftwareRenderInner,
 }
 
@@ -346,6 +360,10 @@ impl EguiSoftwareRender {
             canvas: Vec::new(),
             direct_jobs: Vec::new(),
             prepared: None,
+            #[cfg(feature = "vello_cpu")]
+            vello: None,
+            #[cfg(feature = "vello_cpu")]
+            vello_frame: None,
             inner: EguiSoftwareRenderInner {
                 textures: Default::default(),
                 tiles_dim: Default::default(),
@@ -448,6 +466,21 @@ impl EguiSoftwareRender {
         textures_delta: &mut egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> DirtyRect {
+        #[cfg(feature = "vello_cpu")]
+        if self.inner.caching == SoftwareRenderCaching::VelloCpu {
+            let (width, height) = (buffer_ref.width, buffer_ref.height);
+            let damage = self.prepare(
+                width,
+                height,
+                BufferState::Buffer1Zeroed,
+                ctx,
+                shapes,
+                textures_delta,
+                pixels_per_point,
+            );
+            self.draw_impl(buffer_ref, damage, false);
+            return damage;
+        }
         let paint_jobs = self.inner.tessellate(ctx, shapes, pixels_per_point);
         let dirty_rect = self.render_impl(
             buffer_ref,
@@ -566,6 +599,24 @@ impl EguiSoftwareRender {
             ),
             "prepare draws in the given buffer, without the internal one"
         );
+        #[cfg(feature = "vello_cpu")]
+        if self.inner.caching == SoftwareRenderCaching::VelloCpu {
+            let order = self.inner.output_field_order;
+            self.vello
+                .get_or_insert_with(|| vello::VelloRender::new(order))
+                .set_textures(textures_delta);
+            self.vello_frame = Some((ctx.clone(), shapes));
+            let damage = self.prepare_impl(
+                width,
+                height,
+                buffer_state,
+                Vec::new(),
+                textures_delta,
+                pixels_per_point,
+            );
+            textures_delta.clear();
+            return damage;
+        }
         let paint_jobs = self.inner.tessellate(ctx, shapes, pixels_per_point);
         let dirty_rect = self.prepare_impl(
             width,
@@ -618,7 +669,7 @@ impl EguiSoftwareRender {
         }
         // A frame prepared but not drawn, having no damage.
         if let Some(prepared) = self.prepared.take() {
-            self.inner.free_textures(&prepared.freed_textures);
+            self.free_textures(&prepared.freed_textures);
         }
         assert!(width > 0);
         assert!(height > 0);
@@ -631,9 +682,19 @@ impl EguiSoftwareRender {
             max_y: height,
         };
         // TODO: need to deal with user textures. Either make the fields of EguiUserTextures pub or need to come up with a replacement.
-        self.inner.set_textures(textures_delta);
+        #[cfg(feature = "vello_cpu")]
+        let vello = self.inner.caching == SoftwareRenderCaching::VelloCpu;
+        #[cfg(not(feature = "vello_cpu"))]
+        let vello = false;
+        // vello keeps its own textures.
+        if !vello {
+            self.inner.set_textures(textures_delta);
+        }
 
         let damage = match self.inner.caching {
+            // Its textures are set by `prepare`, it draws everything.
+            #[cfg(feature = "vello_cpu")]
+            SoftwareRenderCaching::VelloCpu => canvas,
             SoftwareRenderCaching::Direct => {
                 self.direct_jobs = paint_jobs;
                 canvas
@@ -686,6 +747,16 @@ impl EguiSoftwareRender {
         let flag = prepared.buffer_state.as_flag();
         if !redraw.is_empty() {
             match self.inner.caching {
+                #[cfg(feature = "vello_cpu")]
+                SoftwareRenderCaching::VelloCpu => {
+                    let (ctx, shapes) = self.vello_frame.take().expect("prepared");
+                    self.vello.as_mut().expect("prepared").draw(
+                        buffer_ref,
+                        &ctx,
+                        shapes,
+                        prepared.pixels_per_point,
+                    );
+                }
                 SoftwareRenderCaching::Direct => self.inner.render_direct(
                     buffer_ref,
                     is_new_zeroed,
@@ -713,7 +784,29 @@ impl EguiSoftwareRender {
             }
         }
         self.direct_jobs.clear();
-        self.inner.free_textures(&prepared.freed_textures);
+        self.free_textures(&prepared.freed_textures);
+    }
+
+    /// Set and free textures outside of a frame, as [`egui_kittest`] gives them.
+    #[cfg(feature = "test_render")]
+    pub(crate) fn apply_textures(&mut self, delta: &egui::TexturesDelta) {
+        self.inner.set_textures(delta);
+        #[cfg(feature = "vello_cpu")]
+        {
+            let order = self.inner.output_field_order;
+            self.vello
+                .get_or_insert_with(|| vello::VelloRender::new(order))
+                .set_textures(delta);
+        }
+        self.free_textures(&delta.free.iter().copied().collect::<Vec<_>>());
+    }
+
+    fn free_textures(&mut self, freed: &[egui::TextureId]) {
+        self.inner.free_textures(freed);
+        #[cfg(feature = "vello_cpu")]
+        if let Some(vello) = &mut self.vello {
+            vello.free_textures(freed);
+        }
     }
 }
 
@@ -875,6 +968,8 @@ impl EguiSoftwareRenderInner {
             }
             // They redraw the rect they are given.
             SoftwareRenderCaching::Mesh | SoftwareRenderCaching::Direct => {}
+            #[cfg(feature = "vello_cpu")]
+            SoftwareRenderCaching::VelloCpu => {}
         }
     }
 
