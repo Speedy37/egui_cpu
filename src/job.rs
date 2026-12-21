@@ -256,7 +256,8 @@ pub(crate) fn shapes_to_jobs(
                     clip_rect: prim.clip_rect,
                     items: alloc::vec![JobItem::Mesh(mesh)],
                 }),
-                Primitive::Callback(_) => None,
+                // Embedded viewports, not supported
+                Primitive::Callback(_) | Primitive::Clear(_) => None,
             })
             .collect();
     }

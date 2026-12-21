@@ -841,7 +841,7 @@ impl EguiSoftwareRenderInner {
         let start = std::time::Instant::now();
 
         let options = ctx.tessellation_options(|options| *options);
-        let font_tex_size = ctx.fonts(|fonts| fonts.font_image_size());
+        let font_tex_size = ctx.fonts(|fonts| fonts.font_image_resolution());
         let paint_jobs = job::shapes_to_jobs(pixels_per_point, options, font_tex_size, shapes);
 
         #[cfg(feature = "raster_stats")]
@@ -1668,11 +1668,11 @@ impl EguiSoftwareRenderInner {
                 }
                 let pixels = match &delta.image {
                     egui::ImageData::Color(image) => {
-                        assert_eq!(image.width() * image.height(), image.pixels.len());
-                        Cow::Borrowed(&image.pixels)
+                        assert_eq!(image.width() * image.height(), image.pixels().len());
+                        Cow::Borrowed(image.pixels())
                     }
                 };
-                let size = delta.image.size();
+                let size = delta.image.resolution();
                 if let Some(pos) = delta.pos {
                     if let Some(texture) = self.textures.get_mut(id) {
                         for y in 0..size[1] {

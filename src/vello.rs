@@ -79,8 +79,8 @@ impl VelloRender {
         for (id, deltas) in &delta.set {
             for delta in deltas {
                 let egui::ImageData::Color(image) = &delta.image;
-                let size = image.size;
-                let mut bytes: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+                let size = image.resolution();
+                let mut bytes: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
                 if self.bgra {
                     bytes
                         .as_chunks_mut::<4>()
@@ -148,7 +148,7 @@ impl VelloRender {
         let mut options = ctx.tessellation_options(|options| *options);
         // vello anti-aliases the edges of the tessellated triangles.
         options.feathering = false;
-        let font_tex_size = ctx.fonts(|fonts| fonts.font_image_size());
+        let font_tex_size = ctx.fonts(|fonts| fonts.font_image_resolution());
         let mut frame = Frame {
             render: self,
             context: &mut context,
