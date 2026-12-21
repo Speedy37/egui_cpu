@@ -88,26 +88,26 @@ fn inner(item: ItemFn) -> Result<TokenStream> {
     let mut constify_args = Vec::new();
     let mut non_constify_args = Vec::new();
     for input in sig.inputs.iter() {
-        if let FnArg::Typed(typed) = input {
-            if typed.attrs.iter().any(|a| a.path().is_ident(CONSTIFY)) {
-                let Pat::Ident(PatIdent {
-                    ident: arg_name, ..
-                }) = &*typed.pat
-                else {
-                    return Err(syn::Error::new(
-                        typed.pat.span(),
-                        "Only simple identifiers are supported for constifyed args",
-                    ));
-                };
-                if !matches!(&*typed.ty, Type::Path(tp) if tp.path.is_ident("bool")) {
-                    return Err(syn::Error::new(
-                        typed.ty.span(),
-                        "#[constify] only supports `bool` parameters",
-                    ));
-                }
-                constify_args.push((arg_name.clone(), typed.clone()));
-                continue;
+        if let FnArg::Typed(typed) = input
+            && typed.attrs.iter().any(|a| a.path().is_ident(CONSTIFY))
+        {
+            let Pat::Ident(PatIdent {
+                ident: arg_name, ..
+            }) = &*typed.pat
+            else {
+                return Err(syn::Error::new(
+                    typed.pat.span(),
+                    "Only simple identifiers are supported for constifyed args",
+                ));
+            };
+            if !matches!(&*typed.ty, Type::Path(tp) if tp.path.is_ident("bool")) {
+                return Err(syn::Error::new(
+                    typed.ty.span(),
+                    "#[constify] only supports `bool` parameters",
+                ));
             }
+            constify_args.push((arg_name.clone(), typed.clone()));
+            continue;
         }
         non_constify_args.push(remove_attr(input));
     }
@@ -190,7 +190,7 @@ fn inner(item: ItemFn) -> Result<TokenStream> {
                 };
                 Some(quote! { #id })
             })
-            .chain(added_const_args.into_iter());
+            .chain(added_const_args);
         let generic_appl = quote! { ::<#(#all_generic_args),*> };
 
         let fn_ident = &sig.ident;

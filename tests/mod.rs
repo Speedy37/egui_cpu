@@ -268,7 +268,7 @@ mod tests {
     fn test_cpu_render<T: TestApp>(
         px_per_point: f32,
         failed_px_count_thresold: i32,
-        gpu_render_images: &Vec<ImageBuffer<Rgba<u8>, Vec<u8>>>,
+        gpu_render_images: &[ImageBuffer<Rgba<u8>, Vec<u8>>],
         caching_mode: SoftwareRenderCaching,
         buffering_mode: EguiSoftwareTestRenderMode,
         allow_raster_opt: bool,
@@ -308,8 +308,8 @@ mod tests {
             .enumerate()
         {
             if let Some((pixels_failed, diff_image)) = dify(
-                &gpu_render_image,
-                &cpu_render_image,
+                gpu_render_image,
+                cpu_render_image,
                 0.6, // egui's default is 0.6
             ) {
                 if pixels_failed > failed_px_count_thresold {

@@ -120,7 +120,7 @@ impl ComputeTiledDirtyRects {
             if intervals.is_empty() {
                 return;
             }
-            intervals.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            intervals.sort_unstable_by_key(|a| a.0);
             let mut it = intervals.iter().copied();
             if let Some(mut last) = it.next() {
                 for (start, end) in it {

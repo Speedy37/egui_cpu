@@ -7,6 +7,18 @@ use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
 use std::thread;
 use std::time::Duration;
 
+/// Sends `cmd` to the viewport of `ctx` after `secs` seconds, from a named thread.
+fn send_viewport_cmd_after(ctx: &Context, secs: u64, cmd: ViewportCommand) {
+    let ctx = ctx.clone();
+    thread::Builder::new()
+        .name("delayed viewport command".to_owned())
+        .spawn(move || {
+            thread::sleep(Duration::from_secs(secs));
+            ctx.send_viewport_cmd(cmd);
+        })
+        .expect("failed to spawn the delayed viewport command thread");
+}
+
 #[derive(Default)]
 struct EguiApp {
     title_box: String,
@@ -28,12 +40,8 @@ impl EguiApp {
                     .button("Visible(false) -> Wait 5s -> Visible(true)")
                     .clicked()
                 {
-                    let ctx = ctx.clone();
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_secs(5));
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    });
+                    send_viewport_cmd_after(ctx, 5, ViewportCommand::Visible(true));
                 }
 
                 if ui.button("Visible(false) + Close").clicked() {
@@ -58,11 +66,7 @@ impl EguiApp {
                 {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
-                    let ctx = ctx.clone();
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_secs(5));
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    });
+                    send_viewport_cmd_after(ctx, 5, ViewportCommand::Visible(true));
                 }
 
                 if ui.button("Resizable(false)").clicked() {
@@ -139,20 +143,10 @@ impl EguiApp {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 }
                 if ui.button("Minimized(true) 3s delay").clicked() {
-                    let ctx = ctx.clone();
-
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_secs(3));
-                        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-                    });
+                    send_viewport_cmd_after(ctx, 3, ViewportCommand::Minimized(true));
                 }
                 if ui.button("Minimized(false) 3s delay").clicked() {
-                    let ctx = ctx.clone();
-
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_secs(3));
-                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    });
+                    send_viewport_cmd_after(ctx, 3, ViewportCommand::Minimized(false));
                 }
 
                 if ui.button("Maximized(true)").clicked() {
@@ -162,20 +156,10 @@ impl EguiApp {
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
                 }
                 if ui.button("Maximized(true) 3s delay").clicked() {
-                    let ctx = ctx.clone();
-
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_secs(3));
-                        ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
-                    });
+                    send_viewport_cmd_after(ctx, 3, ViewportCommand::Maximized(true));
                 }
                 if ui.button("Maximized(false) 3s delay").clicked() {
-                    let ctx = ctx.clone();
-
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_secs(3));
-                        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
-                    });
+                    send_viewport_cmd_after(ctx, 3, ViewportCommand::Maximized(false));
                 }
 
                 if ui.button("SetTheme(Dark)").clicked() {
@@ -188,12 +172,7 @@ impl EguiApp {
                     ctx.send_viewport_cmd(ViewportCommand::SetTheme(SystemTheme::SystemDefault));
                 }
                 if ui.button("Focus 3s delay").clicked() {
-                    let ctx = ctx.clone();
-
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_secs(3));
-                        ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    });
+                    send_viewport_cmd_after(ctx, 3, ViewportCommand::Focus);
                 }
             });
         });
@@ -221,8 +200,10 @@ fn main() {
     if std::env::var("USE_EFRAME").unwrap_or_default() == "true" {
         eprintln!("WILL RUN USING EFRAME");
         //eframe for reference.
-        let mut native_options = eframe::NativeOptions::default();
-        native_options.run_and_return = true;
+        let mut native_options = eframe::NativeOptions {
+            run_and_return: true,
+            ..Default::default()
+        };
         native_options.viewport.resizable = Some(false);
         native_options.viewport.title = Some("Viewport Command Tester".to_string());
         native_options.viewport.inner_size = Some(Vec2::new(300f32, 300f32));

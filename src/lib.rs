@@ -871,12 +871,12 @@ impl EguiSoftwareRenderInner {
         let buffer_state_flag = buffer_state.as_flag();
         let redraw_everything_this_frame = buffer_state.is_new_zeroed();
         if redraw_everything_this_frame {
-            for (_hash, prim) in cached_primitives.iter_mut() {
+            for prim in cached_primitives.values_mut() {
                 prim.seen_this_or_last_frame = prim.seen_this_frame.unmarked(buffer_state_flag);
                 prim.seen_this_frame.unmark(buffer_state_flag);
             }
         } else {
-            for (_hash, prim) in cached_primitives.iter_mut() {
+            for prim in cached_primitives.values_mut() {
                 prim.seen_this_or_last_frame = prim.seen_this_frame;
                 prim.seen_this_frame.unmark(buffer_state_flag);
             }
@@ -1510,7 +1510,7 @@ impl EguiSoftwareRenderInner {
 
                             update_canvas_tile(
                                 simd_level,
-                                &sorted_prim_cache,
+                                sorted_prim_cache,
                                 canvas_tile_row,
                                 tile_x,
                                 tile_y,

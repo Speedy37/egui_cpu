@@ -106,11 +106,10 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
         if use_nearest_sampling && no_texture_wrap_or_overflow {
             // Can just directly blend the texture over the dst buffer, no need to sample with uv
             let min_uv = [ts_min.x as u32, ts_min.y as u32];
-            let mut tex_row = min_uv[1];
             // unorm_mult(t, 255) == t, and images are often drawn with a white tint
             let tint = draw.const_vert_color_u8x4;
-            for y in min_y..max_y {
-                let tex_row_start = tex_row as u32 * texture.width as u32;
+            for (y, tex_row) in (min_y..max_y).zip(min_uv[1]..) {
+                let tex_row_start = tex_row * texture.width as u32;
                 let tex_start = tex_row_start + min_uv[0];
                 let tex_end = tex_start + max_x - min_x;
 
@@ -122,7 +121,6 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
                 } else {
                     egui_blend_u8_slice_tinted_simd(simd, src, tint, dst);
                 }
-                tex_row += 1;
             }
         } else {
             // There's overflow or can't use nearest. So we need to do full sample.
