@@ -716,15 +716,24 @@ impl EguiSoftwareRender {
                     EguiSoftwareRenderInner::update_dirty_rects,
                 )
             }
-            SoftwareRenderCaching::BlendTiled => self.inner.prepare_tiled(
-                &mut self.tiledcached_primitives,
-                canvas,
-                buffer_state,
-                paint_jobs,
-                pixels_per_point,
-                EguiSoftwareRenderInner::render_prim,
-                EguiSoftwareRenderInner::update_dirty_tiles,
-            ),
+            SoftwareRenderCaching::BlendTiled => {
+                // The cached primitives list the tiles they occupy among those of the canvas they were rendered for.
+                let [tiles_x, tiles_y] = [width, height].map(|size| size.div_ceil(TILE_SIZE));
+                if self.inner.tiles_dim != [tiles_x, tiles_y] {
+                    for prim in self.tiledcached_primitives.values_mut() {
+                        prim.update_occupied_tiles(tiles_x, tiles_y);
+                    }
+                }
+                self.inner.prepare_tiled(
+                    &mut self.tiledcached_primitives,
+                    canvas,
+                    buffer_state,
+                    paint_jobs,
+                    pixels_per_point,
+                    EguiSoftwareRenderInner::render_prim,
+                    EguiSoftwareRenderInner::update_dirty_tiles,
+                )
+            }
         };
 
         self.prepared = Some(Prepared {
@@ -2114,6 +2123,60 @@ fn draw_rect_border_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows minimizes a window to an empty one, drawn as a single pixel, while egui keeps the layout of the size
+    /// before: the same primitives, in fewer tiles.
+    #[test]
+    fn same_primitives_in_a_smaller_canvas_and_back() {
+        const SIZE: (u32, u32) = (640, 400);
+        fn frame(
+            renderer: &mut EguiSoftwareRender,
+            (width, height): (u32, u32),
+            color: egui::Color32,
+        ) -> Vec<[u8; 4]> {
+            let rect =
+                |x0, y0, x1, y1| egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+            // The background covers the single pixel. Clips of their own: not merged in a single primitive.
+            let shapes = [
+                (rect(0.0, 0.0, 640.0, 400.0), egui::Color32::GRAY),
+                (rect(10.0, 10.0, 100.0, 30.0), color),
+                (rect(500.0, 300.0, 630.0, 390.0), color),
+            ]
+            .map(|(rect, color)| egui::epaint::ClippedShape {
+                clip_rect: rect,
+                shape: egui::Shape::rect_filled(rect, 0.0, color),
+                transform_after_tessellation: Default::default(),
+            });
+            let mut pixels = vec![[0; 4]; as_usize(width * height)];
+            renderer.render(
+                &mut BufferMutRef::new(&mut pixels, width, height),
+                BufferState::Buffer1Zeroed,
+                &egui::Context::default(),
+                shapes.into(),
+                &mut Default::default(),
+                1.0,
+            );
+            pixels
+        }
+        let new = || EguiSoftwareRender::new(ColorFieldOrder::Rgba);
+        for caching in [
+            SoftwareRenderCaching::BlendTiled,
+            SoftwareRenderCaching::MeshTiled,
+            SoftwareRenderCaching::Mesh,
+            SoftwareRenderCaching::Direct,
+        ] {
+            let (red, blue) = (egui::Color32::RED, egui::Color32::BLUE);
+            let mut renderer = new().with_caching(caching);
+            let shown = frame(&mut renderer, SIZE, red);
+            assert_eq!(shown[as_usize(350 * SIZE.0 + 600)], red.to_array());
+            frame(&mut renderer, (1, 1), red);
+            assert!(frame(&mut renderer, SIZE, red) == shown);
+            // Changed while minimized
+            frame(&mut renderer, (1, 1), blue);
+            let expected = frame(&mut new().with_caching(caching), SIZE, blue);
+            assert!(frame(&mut renderer, SIZE, blue) == expected);
+        }
+    }
 
     #[test]
     fn ages_up_to_1() {
