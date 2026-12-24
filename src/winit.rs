@@ -150,6 +150,8 @@ struct RunningEguiAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiA
     fullscreen: bool,
     visible: bool,
     input_events: Vec<egui::Event>,
+    /// When to redraw if nothing does before.
+    repaint_at: Option<Instant>,
 }
 
 impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp> Default
@@ -251,6 +253,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             fullscreen,
             visible,
             input_events: Vec::new(),
+            repaint_at: None,
             last_frame_time: None,
         })
     }
@@ -343,9 +346,9 @@ impl<EguiApp: App, InitSurface: FnMut(Context) -> EguiApp> ApplicationHandler<Us
                     if current_pass_nr == cumulative_pass_nr
                         || current_pass_nr == cumulative_pass_nr + 1
                     {
-                        state.request_redraw();
+                        // `about_to_wait` follows
+                        state.repaint_at = Some(state.repaint_at.map_or(when, |at| at.min(when)));
                     }
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(when));
                 }
             }
         }
@@ -392,6 +395,15 @@ impl<EguiApp: App, InitSurface: FnMut(Context) -> EguiApp> ApplicationHandler<Us
                 if let Err(e) = state.handle_event(Event::AboutToWait, event_loop) {
                     *self = Self::Dead(Some(e));
                     event_loop.exit();
+                    return;
+                }
+                match state.repaint_at {
+                    Some(at) if at <= Instant::now() => {
+                        state.repaint_at = None;
+                        state.request_redraw();
+                    }
+                    Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+                    None => {}
                 }
             }
             Self::Dead(_) => {
@@ -462,6 +474,9 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 
         match window_event {
             WindowEvent::RedrawRequested => {
+                // This frame asks again if it needs another one.
+                self.repaint_at = None;
+
                 let size = self.window.inner_size();
                 let width = NonZeroU32::new(size.width).unwrap_or(ONE_PIXEL);
                 let height = NonZeroU32::new(size.height).unwrap_or(ONE_PIXEL);
