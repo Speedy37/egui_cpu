@@ -38,7 +38,7 @@ struct Args {
     #[argh(switch)]
     no_rect: bool,
 
-    /// select the caching mode, defaults to BlendTiled
+    /// select the caching mode, defaults to Tiles
     #[argh(option)]
     caching: Option<CachingArg>,
 }
@@ -57,10 +57,10 @@ fn main() {
     let mut egui_demo = egui_demo_lib::DemoWindows::default();
     let mut egui_color_test = ColorTest::default();
     let caching = match args.caching {
-        Some(CachingArg::BlendTiled) | None => SoftwareRenderCaching::BlendTiled,
+        Some(CachingArg::BlendTiled) => SoftwareRenderCaching::BlendTiled,
         Some(CachingArg::MeshTiled) => SoftwareRenderCaching::MeshTiled,
         Some(CachingArg::Mesh) => SoftwareRenderCaching::Mesh,
-        Some(CachingArg::Tiles) => SoftwareRenderCaching::Tiles,
+        Some(CachingArg::Tiles) | None => SoftwareRenderCaching::Tiles,
         Some(CachingArg::Direct) => SoftwareRenderCaching::Direct,
     };
     let color_order = if cfg!(target_os = "android") {

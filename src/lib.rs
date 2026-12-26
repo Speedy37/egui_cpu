@@ -140,7 +140,7 @@ pub enum ColorFieldOrder {
 pub enum SoftwareRenderCaching {
     /// Cache primitives renders, update the dirty tiles
     ///
-    /// This is the default mode and often the fastest mode, but it cost the most memory
+    /// It costs the most memory
     ///
     /// # Algorithm
     /// * Prepare Mesh from primitives
@@ -175,7 +175,8 @@ pub enum SoftwareRenderCaching {
     Mesh,
     /// No cache, redraw the tiles whose content changed
     ///
-    /// Each shape is followed on its own, instead of all those sharing a clip rect.
+    /// This is the default mode, and most of the time the fastest. Each shape is followed on its own, instead of all
+    /// those sharing a clip rect.
     ///
     /// # Algorithm
     /// * Hash the shapes, in the tiles they touch
@@ -391,7 +392,7 @@ impl EguiSoftwareRender {
                 output_field_order,
                 convert_tris_to_rects: true,
                 allow_raster_opt: true,
-                caching: SoftwareRenderCaching::BlendTiled,
+                caching: SoftwareRenderCaching::Tiles,
                 simd_level: simd_level(),
                 #[cfg(feature = "raster_stats")]
                 stats: Default::default(),
@@ -413,9 +414,7 @@ impl EguiSoftwareRender {
         self
     }
 
-    /// If true: rasterized ClippedPrimitives are cached and rendered to an intermediate tiled canvas. That canvas is
-    /// then rendered over the frame buffer. If false ClippedPrimitives are rendered directly to the frame buffer.
-    /// Rendering without caching is much slower and primarily intended for testing.
+    /// What is kept from a frame to the next, to draw only what changed. Default is [`SoftwareRenderCaching::Tiles`].
     pub fn with_caching(mut self, set: SoftwareRenderCaching) -> Self {
         self.inner.caching = set;
         self

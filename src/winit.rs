@@ -874,7 +874,7 @@ pub struct SoftwareBackendAppConfiguration {
 
     /// Define the caching mode of the renderer
     ///
-    /// Default is [`SoftwareRenderCaching::BlendTiled`]!
+    /// Default is [`SoftwareRenderCaching::Tiles`]!
     pub caching: SoftwareRenderCaching,
 }
 
@@ -922,7 +922,7 @@ impl SoftwareBackendAppConfiguration {
 
             allow_raster_opt: true,
             convert_tris_to_rects: true,
-            caching: SoftwareRenderCaching::BlendTiled,
+            caching: SoftwareRenderCaching::Tiles,
         }
     }
 
@@ -1131,7 +1131,7 @@ impl SoftwareBackendAppConfiguration {
     }
     /// Define the caching mode of the renderer
     ///
-    /// Default is [`SoftwareRenderCaching::BlendTiled`]!
+    /// Default is [`SoftwareRenderCaching::Tiles`]!
     pub const fn caching(mut self, caching: SoftwareRenderCaching) -> Self {
         self.caching = caching;
         self
