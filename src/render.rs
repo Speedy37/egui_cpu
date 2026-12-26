@@ -1,5 +1,3 @@
-#![allow(unsafe_code)]
-
 use crate::{
     BufferMutRef, EguiTexture,
     color::{u8x4_to_vec4, unorm_mult4x4_simd},

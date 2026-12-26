@@ -346,13 +346,11 @@ macro_rules! unreachable_fallback {
         let _ = ($($arg,)*);
         #[cfg(not(debug_assertions))]
         {
-            #[expect(unsafe_code, reason = "the link error is the point")]
             unsafe extern "C" {
                 /// Doesn't exist: a call left after the optimizations can't link
                 fn egui_cpu_wide_simd_fallback_reached() -> !;
             }
             // SAFETY: never runs, LLVM removes the call or the link fails
-            #[expect(unsafe_code, reason = "the link error is the point")]
             unsafe {
                 egui_cpu_wide_simd_fallback_reached()
             }

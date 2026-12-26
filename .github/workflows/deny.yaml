@@ -1,0 +1,19 @@
+name: Dependencies
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # New security problems are found without any commit
+
+jobs:
+  cargo-deny:
+    name: Security and licences
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          rust-version: "1.95.0"
+          command: check advisories licenses

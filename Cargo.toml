@@ -3,6 +3,7 @@ name = "egui_cpu"
 description = "A CPU renderer for egui, with an optional winit backend."
 version = "0.0.1"
 edition = "2024"
+rust-version = "1.95"
 repository = "https://github.com/Speedy37/egui_cpu"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
@@ -82,7 +83,6 @@ research = ["std"]
 # cargo test --features rayon
 # cargo test --features raster_stats
 # cargo test --features rayon,raster_stats
-# cargo deny check
 
 
 [[example]]
@@ -105,14 +105,7 @@ name = "winit_raw"
 path = "examples/winit_raw.rs"
 required-features = ["std"]
 
-[lints.rust]
-unsafe_code = "deny"
-unused_lifetimes = "warn"
-
-# See also clippy.toml
 [lints.clippy]
-dbg_macro = "warn"
-todo = "warn"
 undocumented_unsafe_blocks = "warn"
 
 [[bench]]

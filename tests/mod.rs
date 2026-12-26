@@ -8,7 +8,7 @@ mod tests {
     use egui_cpu::test_render::{CpuTestRenderer, TestRenderMode};
     use egui_cpu::{Caching, ColorFieldOrder, Renderer};
     use egui_kittest::kittest::Queryable;
-    use image::{ImageBuffer, Rgba};
+    use image::RgbaImage;
 
     use egui_kittest::{Harness, HarnessBuilder, TestRenderer};
 
@@ -204,7 +204,7 @@ mod tests {
     fn test_cpu_render<T: TestApp>(
         px_per_point: f32,
         failed_px_count_thresold: i32,
-        gpu_render_images: &[ImageBuffer<Rgba<u8>, Vec<u8>>],
+        gpu_render_images: &[RgbaImage],
         caching_mode: Caching,
         buffering_mode: TestRenderMode,
         allow_raster_opt: bool,
@@ -271,7 +271,7 @@ mod tests {
         renderer: impl TestRenderer + 'static,
         px_per_point: f32,
         save_path_prefix: &str,
-    ) -> Vec<ImageBuffer<Rgba<u8>, Vec<u8>>> {
+    ) -> Vec<RgbaImage> {
         let mut ret = Vec::new();
         let mut harness = HarnessBuilder::default()
             .with_size(T::RESOLUTION)
@@ -297,10 +297,10 @@ mod tests {
 
     // Returning none indicates no diff
     fn dify(
-        gpu_render_image: &ImageBuffer<Rgba<u8>, Vec<u8>>,
-        cpu_render_image: &ImageBuffer<Rgba<u8>, Vec<u8>>,
+        gpu_render_image: &RgbaImage,
+        cpu_render_image: &RgbaImage,
         threshold: f32,
-    ) -> Option<(i32, ImageBuffer<Rgba<u8>, Vec<u8>>)> {
+    ) -> Option<(i32, RgbaImage)> {
         dify::diff::get_results(
             gpu_render_image.clone(),
             cpu_render_image.clone(),
