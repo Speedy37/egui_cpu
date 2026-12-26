@@ -6,7 +6,7 @@ use bevy::{
 };
 
 use egui_software_backend::BufferMutRef;
-use pixel_surface::{Alpha, Surface};
+use pixel_surface::{Alpha, Region, Surface};
 
 pub struct PixelSurfacePlugin;
 
@@ -49,7 +49,9 @@ impl FrameSurface {
     /// Fill a buffer with `clear_color`, let `draw` render over it, and show it.
     pub fn frame(&mut self, clear_color: Color, draw: impl FnOnce(&mut BufferMutRef<'_>)) {
         let clear = rgba_to_u32(clear_color.to_srgba().to_vec4(), self.surface.format());
-        let mut frame = self.surface.begin(None).unwrap();
+        let Some(mut frame) = self.surface.begin().unwrap() else {
+            return; // No buffer to draw in for now
+        };
         let (width, height, stride) = (frame.width(), frame.height(), frame.stride());
         let pixels = frame.pixels_mut();
         for y in 0..height as usize {
@@ -62,7 +64,7 @@ impl FrameSurface {
             height,
             stride,
         ));
-        frame.present().unwrap();
+        frame.present(Region::ALL).unwrap();
     }
 }
 

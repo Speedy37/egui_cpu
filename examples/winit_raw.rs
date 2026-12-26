@@ -181,8 +181,15 @@ fn main() {
                     if !damage.is_empty() {
                         let damage =
                             Rect::new(damage.min_x, damage.min_y, damage.width(), damage.height());
-                        let mut frame = app.surface.begin(Some(damage)).unwrap();
-                        let redraw = frame.redraw();
+                        let Some(mut frame) = app.surface.begin().unwrap() else {
+                            // No buffer to draw in for now, but the renderer counts this frame as drawn: start again
+                            // from an empty one.
+                            app.surface.invalidate();
+                            app.size = None;
+                            window.request_redraw();
+                            return;
+                        };
+                        let redraw = frame.redraw(damage).bounds();
                         let stride = frame.stride();
                         egui_software_render.draw(
                             &mut BufferMutRef::with_stride(
@@ -198,7 +205,7 @@ fn main() {
                                 max_y: redraw.bottom(),
                             },
                         );
-                        frame.present_damage(damage).unwrap();
+                        frame.present(damage).unwrap();
                     }
 
                     let now = Instant::now();

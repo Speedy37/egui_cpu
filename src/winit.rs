@@ -458,6 +458,16 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         self.window.request_redraw();
     }
 
+    /// There is no buffer to draw the prepared frame in, for a hidden window for example: draw another one later.
+    fn skip_frame(&mut self, screenshots: Vec<ScreenshotCallback>) {
+        // The renderer counts this frame as drawn: start again from an empty buffer.
+        self.surface.invalidate();
+        self.surface_size = None;
+        self.screenshots.splice(0..0, screenshots);
+        let retry_at = Instant::now() + RETRY_DELAY;
+        self.repaint_at = Some(self.repaint_at.map_or(retry_at, |at| at.min(retry_at)));
+    }
+
     pub(crate) fn handle_event(
         &mut self,
         event: Event<()>,
@@ -739,7 +749,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     self.surface_size = Some((width, height));
                     BufferState::Buffer1Zeroed
                 };
-                // The damage of the frame, without the buffer which some platforms only hand out knowing it.
+                // The damage of the frame, first: without any there is no need for a buffer.
                 let mut damage = self.renderer.prepare(
                     width,
                     height,
@@ -767,11 +777,18 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                         damage.width(),
                         damage.height(),
                     );
-                    let mut frame = self.surface.begin(Some(damage)).map_err(
-                        SoftwareBackendAppError::surface("pixel_surface::Surface::begin"),
-                    )?;
+                    let Some(mut frame) =
+                        self.surface
+                            .begin()
+                            .map_err(SoftwareBackendAppError::surface(
+                                "pixel_surface::Surface::begin",
+                            ))?
+                    else {
+                        self.skip_frame(screenshots);
+                        return Ok(());
+                    };
                     // The damage, and what changed since this buffer was last shown.
-                    let redraw = frame.redraw();
+                    let redraw = frame.redraw(damage).bounds();
                     let stride = frame.stride();
                     self.renderer.draw(
                         &mut BufferMutRef::with_stride(
@@ -801,7 +818,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     #[cfg(feature = "raster_stats")]
                     let present_start = std::time::Instant::now();
                     frame
-                        .present_damage(damage)
+                        .present(damage)
                         .map_err(SoftwareBackendAppError::surface(
                             "pixel_surface::Frame::present",
                         ))?;
@@ -1179,6 +1196,9 @@ impl Default for SoftwareBackendAppConfiguration {
         Self::new()
     }
 }
+
+/// How long to wait after a frame without any buffer to draw it in.
+const RETRY_DELAY: Duration = Duration::from_millis(100);
 
 const ONE_PIXEL: NonZeroU32 = NonZeroU32::new(1).unwrap();
 
