@@ -22,7 +22,7 @@ enum CachingArg {
 }
 
 #[derive(FromArgs)]
-/// `bevy` example
+/// `winit_raw` example
 struct Args {
     /// disable raster optimizations. Rasterize everything with triangles, always calculate vertex colors, uvs, use
     /// bilinear everywhere, etc... Things should look the same with this set to true while rendering faster.

@@ -57,4 +57,4 @@ fn main() {
 [egui_backend_selector](https://github.com/AlexanderSchuetz97/egui_backend_selector) can be used in conjunction with this crate to automatically fallback to using this software renderer at runtime. 
 
 ## Other examples
-- bevy + pixel_surface see examples/bevy_example folder
+- `examples/winit_raw.rs`: the renderer in your own winit event loop, with `pixel_surface`
