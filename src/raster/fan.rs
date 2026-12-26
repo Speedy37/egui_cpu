@@ -269,6 +269,7 @@ mod tests {
                 TextureOptions::default(),
                 [1, 1],
                 &[Color32::WHITE],
+                0,
             ),
         );
         let mut data = background.to_vec();

@@ -21,6 +21,8 @@ pub struct EguiTexture {
     pub height: usize,
     pub fsize: Vec2,
     pub options: TextureOptions,
+    /// Changes with its contents, never the one of another texture
+    pub version: u64,
 }
 
 impl EguiTexture {
@@ -29,6 +31,7 @@ impl EguiTexture {
         options: TextureOptions,
         size: [usize; 2],
         pixels: &[Color32],
+        version: u64,
     ) -> EguiTexture {
         let data = pixels
             .iter()
@@ -47,6 +50,7 @@ impl EguiTexture {
             fsize: vec2(size[0] as f32, size[1] as f32),
             options,
             uv_zero_val,
+            version,
         }
     }
 

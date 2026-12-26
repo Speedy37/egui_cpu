@@ -185,6 +185,8 @@ pub enum SoftwareRenderCaching {
 
 struct EguiSoftwareRenderInner {
     textures: HashMap<egui::TextureId, EguiTexture>,
+    /// The last [`EguiTexture::version`] given
+    last_texture_version: u64,
     /// Tiles grid size (cols, rows)
     tiles_dim: [u32; 2],
     /// dirty tiles for [`SoftwareRenderCaching::BlendTiled`]
@@ -369,6 +371,7 @@ impl EguiSoftwareRender {
             vello_frame: None,
             inner: EguiSoftwareRenderInner {
                 textures: Default::default(),
+                last_texture_version: 0,
                 tiles_dim: Default::default(),
                 dirty_tiles: Default::default(),
                 dirty_rects: Default::default(),
@@ -1167,6 +1170,7 @@ impl EguiSoftwareRenderInner {
                         };
                         hasher.hash_u64(kind);
                         hasher.hash_u64(id);
+                        hasher.hash_u64(self.texture_version(mesh.texture_id));
                         for ind in &mesh.indices {
                             let v = mesh.vertices[*ind as usize];
 
@@ -1200,6 +1204,7 @@ impl EguiSoftwareRenderInner {
                     JobItem::Text(text) => {
                         hasher.hash(2, text.galley.rows.len() as u32);
                         hasher.hash(text.pixels_per_point.to_bits(), 0);
+                        hasher.hash_u64(self.texture_version(egui::TextureId::default()));
                         // The glyphs as they are drawn: their rects, atlas rects and colors
                         for row in &text.galley.rows {
                             let row_pos = text.pos + row.pos.to_vec2();
@@ -1671,6 +1676,11 @@ impl EguiSoftwareRenderInner {
         dirty_rect
     }
 
+    /// Hashed with the texture's id for the cache to see its new contents, 0 for a missing one
+    fn texture_version(&self, id: egui::TextureId) -> u64 {
+        self.textures.get(&id).map_or(0, |texture| texture.version)
+    }
+
     fn set_textures(&mut self, textures_delta: &egui::TexturesDelta) {
         #[cfg(feature = "raster_stats")]
         let start = std::time::Instant::now();
@@ -1678,6 +1688,8 @@ impl EguiSoftwareRenderInner {
         // A texture's deltas, in the order to apply them
         for (id, deltas) in &textures_delta.set {
             for delta in deltas {
+                self.last_texture_version += 1;
+                let version = self.last_texture_version;
                 if delta.options.magnification != delta.options.minification {
                     // Would need helper lanes to impl?
                     #[cfg(feature = "log")]
@@ -1694,6 +1706,10 @@ impl EguiSoftwareRenderInner {
                 let size = delta.image.resolution();
                 if let Some(pos) = delta.pos {
                     if let Some(texture) = self.textures.get_mut(id) {
+                        // New glyphs are added to the font atlas beside those already drawn, whose cache stays valid
+                        if *id != egui::TextureId::default() {
+                            texture.version = version;
+                        }
                         for y in 0..size[1] {
                             for x in 0..size[0] {
                                 let src_pos = x + y * size[0];
@@ -1708,8 +1724,13 @@ impl EguiSoftwareRenderInner {
                         }
                     }
                 } else {
-                    let new_texture =
-                        EguiTexture::new(self.output_field_order, delta.options, size, &pixels);
+                    let new_texture = EguiTexture::new(
+                        self.output_field_order,
+                        delta.options,
+                        size,
+                        &pixels,
+                        version,
+                    );
 
                     self.textures.insert(*id, new_texture);
                 }
@@ -2304,6 +2325,35 @@ mod tests {
             (vec![], Default::default()),
         ];
         assert_cached_frames_match_full_renders("removed", frames);
+    }
+
+    #[test]
+    fn cache_sees_texture_updates() {
+        let id = egui::TextureId::Managed(7);
+        let canvas = square(0.0, 0.0, 256.0);
+        let image = |size, color| egui::ColorImage::filled([size, size], color);
+        let full =
+            |color| egui::epaint::ImageDelta::full(image(8, color), egui::TextureOptions::NEAREST);
+        let partial = |color| {
+            egui::epaint::ImageDelta::partial(
+                [2, 2],
+                image(4, color),
+                egui::TextureOptions::NEAREST,
+            )
+        };
+        let frames = [
+            full(egui::Color32::RED),
+            full(egui::Color32::GREEN),
+            partial(egui::Color32::BLUE),
+        ]
+        .map(|delta| {
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            let shape = egui::Shape::image(id, square(20.0, 30.0, 64.0), uv, egui::Color32::WHITE);
+            let mut textures = egui::TexturesDelta::default();
+            textures.set.entry(id).or_default().push(delta);
+            (vec![clipped(canvas, shape)], textures)
+        });
+        assert_cached_frames_match_full_renders("texture", frames);
     }
 
     /// The internal canvas of `AlwaysBlit` isn't reused after a frame drawn elsewhere, a resize to as many pixels, or
