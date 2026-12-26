@@ -26,6 +26,12 @@ renderer.render(
 ```
 
 ## winit quickstart
+
+```sh
+cargo add egui_cpu egui
+cargo add egui_extras --features all_loaders
+```
+
 ```rust
 use egui_cpu::{Backend, Config};
 

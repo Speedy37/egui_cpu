@@ -1,13 +1,19 @@
 [package]
 name = "egui_cpu"
 description = "A CPU renderer for egui, with an optional winit backend."
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 repository = "https://github.com/Speedy37/egui_cpu"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 keywords = ["egui", "raster", "software", "render", "cpu"]
+categories = ["gui", "graphics", "rendering"]
+# Only what users need: the tests have a 1.4 MB font
+include = ["/src", "/examples/winit*.rs", "/examples/utils", "/README.md", "/LICENSE-*"]
+
+[package.metadata.docs.rs]
+features = ["rayon", "log", "raster_stats", "test_render"]
 
 [dependencies]
 egui = { version = "0.38", default-features = false }
