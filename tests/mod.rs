@@ -222,18 +222,8 @@ mod tests {
                 "tests/tmp/gpu_px_per_point",
             );
 
-            for caching_mode in [
-                SoftwareRenderCaching::Direct,
-                SoftwareRenderCaching::BlendTiled,
-                SoftwareRenderCaching::MeshTiled,
-                SoftwareRenderCaching::Mesh,
-                SoftwareRenderCaching::Tiles,
-            ] {
-                let failed_px_count_thresold = if caching_mode == SoftwareRenderCaching::BlendTiled
-                    && px_per_point == 1.0833334
-                {
-                    30
-                } else if px_per_point == 1.5 {
+            for caching_mode in [SoftwareRenderCaching::Direct, SoftwareRenderCaching::Tiles] {
+                let failed_px_count_thresold = if px_per_point == 1.5 {
                     // egui's checkerboard is a nearest sampled texture with uvs interpolated per pixel. At 1.5 px per
                     // point its cell edges fall on pixel centers, where our interpolation and the GPU's can round to
                     // either cell: the seams between cells differ, up to about 50 pixels per frame.

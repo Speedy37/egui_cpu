@@ -18,9 +18,6 @@ mod winit_app;
 
 #[derive(FromArgValue)]
 enum CachingArg {
-    BlendTiled,
-    MeshTiled,
-    Mesh,
     Tiles,
     Direct,
 }
@@ -57,9 +54,6 @@ fn main() {
     let mut egui_demo = egui_demo_lib::DemoWindows::default();
     let mut egui_color_test = ColorTest::default();
     let caching = match args.caching {
-        Some(CachingArg::BlendTiled) => SoftwareRenderCaching::BlendTiled,
-        Some(CachingArg::MeshTiled) => SoftwareRenderCaching::MeshTiled,
-        Some(CachingArg::Mesh) => SoftwareRenderCaching::Mesh,
         Some(CachingArg::Tiles) | None => SoftwareRenderCaching::Tiles,
         Some(CachingArg::Direct) => SoftwareRenderCaching::Direct,
     };

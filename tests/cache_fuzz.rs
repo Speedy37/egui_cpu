@@ -339,19 +339,10 @@ fn fuzz(caching: SoftwareRenderCaching, always_blit: bool, seed: u32) {
         ));
 
         // Rounding errors only: the interpolation of the colors starts at the redrawn pixels, 1 level for each of the
-        // primitives on a pixel. BlendTiled draws them at other coordinates too: up to 10 on the corners of thin boxes.
-        let tolerance = if caching == SoftwareRenderCaching::BlendTiled {
-            12
-        } else {
-            3
-        };
-        for (name, expected, tolerance) in [
-            ("a full redraw", &expected, 3),
-            ("Direct", &expected_direct, tolerance),
-        ] {
-            let differs = |(a, b): (&[u8; 4], &[u8; 4])| {
-                a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > tolerance)
-            };
+        // primitives on a pixel.
+        let differs =
+            |(a, b): (&[u8; 4], &[u8; 4])| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 3);
+        for (name, expected) in [("a full redraw", &expected), ("Direct", &expected_direct)] {
             let count = pixels.iter().zip(expected).filter(|p| differs(*p)).count();
             if let Some(at) = pixels.iter().zip(expected).position(differs) {
                 panic!(
@@ -373,21 +364,6 @@ fn fuzz_all(caching: SoftwareRenderCaching) {
     for seed in 0..SEEDS {
         fuzz(caching, seed % 4 == 0, seed);
     }
-}
-
-#[test]
-fn blend_tiled_matches_full_redraws() {
-    fuzz_all(SoftwareRenderCaching::BlendTiled);
-}
-
-#[test]
-fn mesh_tiled_matches_full_redraws() {
-    fuzz_all(SoftwareRenderCaching::MeshTiled);
-}
-
-#[test]
-fn mesh_matches_full_redraws() {
-    fuzz_all(SoftwareRenderCaching::Mesh);
 }
 
 #[test]

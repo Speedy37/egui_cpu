@@ -67,12 +67,8 @@ pub(crate) struct RenderStats {
     pub raster: Mutex<RasterStats>,
     pub tessellate: DurationStat,
     pub set_textures: DurationStat,
-    pub render_prims_to_cache: DurationStat,
-    pub update_dirty_rect: DurationStat,
-    pub update_dirty_tiles: DurationStat,
-    pub update_dirty_rects: DurationStat,
-    pub render_from_meshcache: DurationStat,
-    pub render_from_tiledcache: DurationStat,
+    pub prepare_tiles: DurationStat,
+    pub draw_tiles: DurationStat,
     pub render_direct: DurationStat,
     pub blit_canvas_to_buffer: DurationStat,
     #[cfg(feature = "winit")]
@@ -187,12 +183,8 @@ impl RenderStats {
                     };
                     stat("tessellate", &self.tessellate);
                     stat("set_textures", &self.set_textures);
-                    stat("render_prims_to_cache", &self.render_prims_to_cache);
-                    stat("update_dirty_rect", &self.update_dirty_rect);
-                    stat("update_dirty_tiles", &self.update_dirty_tiles);
-                    stat("update_dirty_rects", &self.update_dirty_rects);
-                    stat("render_from_tiledcache", &self.render_from_tiledcache);
-                    stat("render_from_meshcache", &self.render_from_meshcache);
+                    stat("prepare_tiles", &self.prepare_tiles);
+                    stat("draw_tiles", &self.draw_tiles);
                     stat("render_direct", &self.render_direct);
                     stat("blit_canvas_to_buffer", &self.blit_canvas_to_buffer);
                     #[cfg(feature = "winit")]

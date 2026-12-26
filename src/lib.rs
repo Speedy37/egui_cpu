@@ -74,16 +74,14 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-use core::ops::{Deref, DerefMut, Range};
+use core::ops::Range;
 #[cfg(feature = "raster_stats")]
 use std::sync::Arc;
 
-use alloc::{borrow::Cow, vec, vec::Vec};
+use alloc::{borrow::Cow, vec::Vec};
 
-use ahash::{HashMap, HashSet};
-use egui::{Vec2, vec2};
-#[cfg(feature = "rayon")]
-use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use ahash::HashMap;
+use egui::Vec2;
 
 #[cfg(feature = "raster_stats")]
 use crate::stats::RenderStats;
@@ -91,7 +89,6 @@ use fearless_simd::Level;
 
 use crate::{
     color::{egui_blend_u8_slice_simd, swizzle_rgba_bgra},
-    dirty_rect::ComputeTiledDirtyRects,
     egui_texture::EguiTexture,
     hash::Hash64,
     job::{JobItem, PaintJob},
@@ -138,45 +135,9 @@ pub enum ColorFieldOrder {
 /// Caching mode for the renderer
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SoftwareRenderCaching {
-    /// Cache primitives renders, update the dirty tiles
+    /// Redraw the tiles whose content changed
     ///
-    /// It costs the most memory
-    ///
-    /// # Algorithm
-    /// * Prepare Mesh from primitives
-    /// * Hash prepared meshes for changes
-    /// * Render non already cached meshes to cache
-    /// * Mark dirty tiles
-    /// * Reclaim unused cached meshes renders
-    /// * Render dirty tiles by blending cache renders
-    BlendTiled,
-    /// Cache primitives meshes, redraw primitives intersecting a set of changed bboxes
-    ///
-    /// Primitives are rendered clipped per intersection with a non overlapping set
-    /// of changed tiled bounding boxes.
-    ///
-    /// # Algorithm
-    /// * Prepare Mesh from primitives
-    /// * Hash prepared meshes for changes
-    /// * Accumulate dirty primitives bounding boxes
-    /// * Reclaim unused cached meshes
-    /// * Generate non overlaping set of tiled bounding boxes
-    /// * Render primitives intersecting tiled bounding boxes.
-    MeshTiled,
-    /// Cache primitives meshes, redraw primitives in the smallest changed bbox
-    ///
-    /// Primitives are rendered clipped to the union of changed bounding boxes.
-    ///
-    /// # Algorithm
-    /// * Prepare Mesh from primitives
-    /// * Hash prepared meshes for changes
-    /// * Reclaim unused cached meshes
-    /// * Render primitives intersecting dirty rect
-    Mesh,
-    /// No cache, redraw the tiles whose content changed
-    ///
-    /// This is the default mode, and most of the time the fastest. Each shape is followed on its own, instead of all
-    /// those sharing a clip rect.
+    /// This is the default mode.
     ///
     /// # Algorithm
     /// * Hash the shapes, in the tiles they touch
@@ -198,12 +159,6 @@ struct EguiSoftwareRenderInner {
     textures: HashMap<egui::TextureId, EguiTexture>,
     /// The last [`EguiTexture::version`] given
     last_texture_version: u64,
-    /// Tiles grid size (cols, rows)
-    tiles_dim: [u32; 2],
-    /// dirty tiles for [`SoftwareRenderCaching::BlendTiled`]
-    dirty_tiles: Vec<u8>,
-    /// dirty rects for [`SoftwareRenderCaching::MeshTiled`]
-    dirty_rects: ComputeTiledDirtyRects,
     output_field_order: ColorFieldOrder,
     convert_tris_to_rects: bool,
     allow_raster_opt: bool,
@@ -345,10 +300,6 @@ impl BufferState {
 
 /// Software render backend for egui.
 pub struct EguiSoftwareRender {
-    /// Cache for [`SoftwareRenderCaching::BlendTiled`]
-    tiledcached_primitives: HashMap<u64, TiledCachedPrimitive>,
-    /// Cache for [`SoftwareRenderCaching::MeshTiled`] or [`SoftwareRenderCaching::Mesh`]
-    dirtycached_primitives: HashMap<u64, MeshCachedPrimitive>,
     /// State of [`SoftwareRenderCaching::Tiles`]
     tiles: tiles::TileRender,
     /// Internal single buffering for [`BufferState::AlwaysBlit`] or [`BufferState::AlwaysBlend`]
@@ -372,8 +323,6 @@ impl EguiSoftwareRender {
     ///   output buffer order.
     pub fn new(output_field_order: ColorFieldOrder) -> Self {
         EguiSoftwareRender {
-            tiledcached_primitives: Default::default(),
-            dirtycached_primitives: Default::default(),
             tiles: Default::default(),
             canvas: Vec::new(),
             canvas_size: None,
@@ -386,9 +335,6 @@ impl EguiSoftwareRender {
             inner: EguiSoftwareRenderInner {
                 textures: Default::default(),
                 last_texture_version: 0,
-                tiles_dim: Default::default(),
-                dirty_tiles: Default::default(),
-                dirty_rects: Default::default(),
                 output_field_order,
                 convert_tris_to_rects: true,
                 allow_raster_opt: true,
@@ -448,13 +394,9 @@ impl EguiSoftwareRender {
     ///
     /// This will cause the next render to redraw everything
     pub fn clear_cache(&mut self) {
-        self.tiledcached_primitives = Default::default();
-        self.dirtycached_primitives = Default::default();
         self.tiles = Default::default();
         self.canvas = Vec::new();
         self.canvas_size = None;
-        self.inner.dirty_tiles = Default::default();
-        self.inner.dirty_rects = Default::default();
     }
 
     /// Renders the given paint jobs to buffer_ref. Alternatively, when using caching
@@ -678,17 +620,12 @@ impl EguiSoftwareRender {
     pub fn draw(&mut self, buffer_ref: &mut BufferMutRef, redraw: DirtyRect) {
         let prepared = self.prepared.as_ref().expect("prepare before draw");
         let canvas = prepared.canvas;
-        let damage = prepared.damage;
         let redraw = redraw
             .intersection(canvas)
             .unwrap_or(DirtyRect::new_empty());
-        // A zeroed buffer state redraws all the primitives, but only marks the tiles that hold some: the others must
-        // still be cleared.
-        if redraw != damage || prepared.buffer_state.is_new_zeroed() {
-            self.inner.extend_dirty(canvas, damage, redraw);
-            if self.inner.caching == SoftwareRenderCaching::Tiles {
-                self.tiles.extend_dirty(redraw);
-            }
+        // The others redraw everything.
+        if self.inner.caching == SoftwareRenderCaching::Tiles && redraw != prepared.damage {
+            self.tiles.extend_dirty(redraw);
         }
         self.draw_impl(buffer_ref, redraw, false);
     }
@@ -741,48 +678,14 @@ impl EguiSoftwareRender {
             SoftwareRenderCaching::Tiles => self.tiles.prepare(
                 &self.inner,
                 canvas,
-                buffer_state.as_flag(),
+                buffer_state.index(),
                 buffer_state.is_new_zeroed(),
                 paint_jobs,
                 pixels_per_point,
             ),
-            SoftwareRenderCaching::MeshTiled | SoftwareRenderCaching::Mesh => {
-                self.inner.prepare_tiled(
-                    &mut self.dirtycached_primitives,
-                    canvas,
-                    buffer_state,
-                    paint_jobs,
-                    pixels_per_point,
-                    |_self, prim, clip_rect, px_mesh| MeshCachedPrimitive {
-                        inner: prim,
-                        px_mesh,
-                        clip_rect,
-                    },
-                    EguiSoftwareRenderInner::update_dirty_rects,
-                )
-            }
-            SoftwareRenderCaching::BlendTiled => {
-                // The cached primitives list the tiles they occupy among those of the canvas they were rendered for.
-                let [tiles_x, tiles_y] = [width, height].map(|size| size.div_ceil(TILE_SIZE));
-                if self.inner.tiles_dim != [tiles_x, tiles_y] {
-                    for prim in self.tiledcached_primitives.values_mut() {
-                        prim.update_occupied_tiles(tiles_x, tiles_y);
-                    }
-                }
-                self.inner.prepare_tiled(
-                    &mut self.tiledcached_primitives,
-                    canvas,
-                    buffer_state,
-                    paint_jobs,
-                    pixels_per_point,
-                    EguiSoftwareRenderInner::render_prim,
-                    EguiSoftwareRenderInner::update_dirty_tiles,
-                )
-            }
         };
 
         self.prepared = Some(Prepared {
-            buffer_state,
             canvas,
             damage,
             freed_textures: textures_delta.free.iter().copied().collect(),
@@ -798,7 +701,6 @@ impl EguiSoftwareRender {
             (prepared.canvas.max_x, prepared.canvas.max_y),
             "the buffer is of the prepared size"
         );
-        let flag = prepared.buffer_state.as_flag();
         if !redraw.is_empty() {
             match self.inner.caching {
                 #[cfg(feature = "vello_cpu")]
@@ -818,27 +720,15 @@ impl EguiSoftwareRender {
                     prepared.pixels_per_point,
                 ),
                 SoftwareRenderCaching::Tiles => {
+                    #[cfg(feature = "raster_stats")]
+                    let start = std::time::Instant::now();
+
                     self.tiles
                         .draw(&self.inner, buffer_ref, prepared.canvas, is_new_zeroed);
+
+                    #[cfg(feature = "raster_stats")]
+                    self.inner.stats.draw_tiles.mark(start);
                 }
-                SoftwareRenderCaching::MeshTiled | SoftwareRenderCaching::Mesh => {
-                    self.inner.draw_tiled(
-                        &self.dirtycached_primitives,
-                        buffer_ref,
-                        flag,
-                        redraw,
-                        is_new_zeroed,
-                        EguiSoftwareRenderInner::render_from_meshcache,
-                    );
-                }
-                SoftwareRenderCaching::BlendTiled => self.inner.draw_tiled(
-                    &self.tiledcached_primitives,
-                    buffer_ref,
-                    flag,
-                    redraw,
-                    is_new_zeroed,
-                    EguiSoftwareRenderInner::render_from_tiledcache,
-                ),
             }
         }
         self.direct_jobs.clear();
@@ -870,7 +760,6 @@ impl EguiSoftwareRender {
 
 /// What [`EguiSoftwareRender::prepare`] leaves for [`EguiSoftwareRender::draw`].
 struct Prepared {
-    buffer_state: BufferState,
     /// The whole buffer.
     canvas: DirtyRect,
     /// The pixels that changed since the previous frame.
@@ -907,130 +796,6 @@ impl EguiSoftwareRenderInner {
             self.stats.tessellate.mark(start);
         }
         paint_jobs
-    }
-
-    /// Update the cache with the paint jobs, and return the rect of the pixels that changed since the previous frame.
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_tiled<P, F, U>(
-        &mut self,
-        cached_primitives: &mut HashMap<u64, P>,
-        canvas_rect: DirtyRect,
-        buffer_state: BufferState,
-        paint_jobs: Vec<PaintJob>,
-        pixels_per_point: f32,
-        f_render_prims_to_cache: F,
-        f_update_dirty_tiles: U,
-    ) -> DirtyRect
-    where
-        P: DerefMut<Target = CacheReuse> + Sync + Send,
-        F: Fn(&Self, CacheReuse, egui::Rect, PaintJob) -> P + Sync + Send,
-        U: Fn(&mut Self, BufferStateFlag, DirtyRect, &HashMap<u64, P>),
-    {
-        let buffer_state_flag = buffer_state.as_flag();
-        let redraw_everything_this_frame = buffer_state.is_new_zeroed();
-        if redraw_everything_this_frame {
-            for prim in cached_primitives.values_mut() {
-                prim.seen_this_or_last_frame = prim.seen_this_frame.unmarked(buffer_state_flag);
-                prim.seen_this_frame.unmark(buffer_state_flag);
-            }
-        } else {
-            for prim in cached_primitives.values_mut() {
-                prim.seen_this_or_last_frame = prim.seen_this_frame;
-                prim.seen_this_frame.unmark(buffer_state_flag);
-            }
-        }
-
-        self.tiles_dim = [
-            canvas_rect.max_x.div_ceil(TILE_SIZE),
-            canvas_rect.max_y.div_ceil(TILE_SIZE),
-        ];
-
-        self.render_prims_to_cache(
-            cached_primitives,
-            buffer_state_flag,
-            paint_jobs,
-            pixels_per_point,
-            f_render_prims_to_cache,
-        );
-
-        let mut dirty_rect =
-            self.update_dirty_rect(buffer_state_flag, canvas_rect, cached_primitives);
-
-        if !dirty_rect.is_empty() {
-            f_update_dirty_tiles(self, buffer_state_flag, canvas_rect, cached_primitives);
-        }
-
-        // clear_unused_cached_prims
-        cached_primitives.retain(|_hash, prim| !prim.seen_this_frame.all_false());
-
-        if redraw_everything_this_frame {
-            dirty_rect = canvas_rect;
-        }
-        dirty_rect
-    }
-
-    /// Draw the primitives seen this frame in `dirty_rect`.
-    fn draw_tiled<P, R>(
-        &self,
-        cached_primitives: &HashMap<u64, P>,
-        buffer_ref: &mut BufferMutRef,
-        buffer_state_flag: BufferStateFlag,
-        dirty_rect: DirtyRect,
-        is_new_zeroed: bool,
-        f_render: R,
-    ) where
-        P: Deref<Target = CacheReuse>,
-        R: Fn(&Self, &[&P], &mut BufferMutRef, DirtyRect, bool),
-    {
-        let mut sorted_prim_cache = cached_primitives
-            .values()
-            .filter(|c| c.seen_this_frame.is_true(buffer_state_flag))
-            .collect::<Vec<_>>();
-        sorted_prim_cache.sort_unstable_by_key(|prim| prim.z_order(buffer_state_flag));
-        f_render(
-            self,
-            &sorted_prim_cache,
-            buffer_ref,
-            dirty_rect,
-            is_new_zeroed,
-        );
-    }
-
-    /// Mark all of `redraw` dirty, beyond the `damage` of the primitives that changed.
-    fn extend_dirty(&mut self, canvas_rect: DirtyRect, damage: DirtyRect, redraw: DirtyRect) {
-        match self.caching {
-            SoftwareRenderCaching::BlendTiled => {
-                let [tiles_x, tiles_y] = self.tiles_dim;
-                self.dirty_tiles.resize(as_usize(tiles_x * tiles_y), 0);
-                if damage.is_empty() {
-                    // Not updated by `prepare_tiled`.
-                    self.dirty_tiles.fill(0);
-                }
-                if redraw.is_empty() {
-                    return;
-                }
-                for tile_y in
-                    redraw.min_y / TILE_SIZE..redraw.max_y.div_ceil(TILE_SIZE).min(tiles_y)
-                {
-                    for tile_x in
-                        redraw.min_x / TILE_SIZE..redraw.max_x.div_ceil(TILE_SIZE).min(tiles_x)
-                    {
-                        self.dirty_tiles[as_usize(tile_x + tile_y * tiles_x)] |=
-                            Self::DIRTY_TILE_MASK;
-                    }
-                }
-            }
-            SoftwareRenderCaching::MeshTiled => {
-                self.dirty_rects
-                    .set_bboxes(canvas_rect, core::iter::once(redraw));
-            }
-            // They redraw the rect they are given.
-            SoftwareRenderCaching::Mesh | SoftwareRenderCaching::Direct => {}
-            // Its tiles aren't here
-            SoftwareRenderCaching::Tiles => {}
-            #[cfg(feature = "vello_cpu")]
-            SoftwareRenderCaching::VelloCpu => {}
-        }
     }
 
     /// Render directly into buffer without cache. This is much slower and mainly intended for testing.
@@ -1094,92 +859,6 @@ impl EguiSoftwareRenderInner {
         {
             self.stats.render_direct.mark(start);
         }
-    }
-
-    fn render_prim(
-        &self,
-        prim: CacheReuse,
-        _clip_rect: egui::Rect,
-        px_mesh: PaintJob,
-    ) -> TiledCachedPrimitive {
-        let (width, height) = (prim.rect.width(), prim.rect.height());
-        let offset = -vec2(prim.rect.min_x as f32, prim.rect.min_y as f32);
-        let mut prim = TiledCachedPrimitive {
-            inner: prim,
-            buffer: vec![[0u8; 4]; as_usize(width * height)],
-            occupied_tiles: Vec::with_capacity(64),
-        };
-        let mut buffer_ref = BufferMutRef {
-            data: &mut prim.buffer,
-            width,
-            height,
-            stride: width,
-            width_extent: width - 1,
-            height_extent: height - 1,
-        };
-
-        // The buffer only has the pixels in the clip rect
-        let clip_rect =
-            egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width as f32, height as f32));
-
-        let render_in_low_precision = width > 4096 || height > 4096;
-        if render_in_low_precision {
-            // Seems to not be an issue in direct draw? Seems like a bug.
-            draw_paint_job::<2>(
-                self.simd_level,
-                &self.textures,
-                &mut buffer_ref,
-                &clip_rect,
-                &px_mesh,
-                offset,
-                self.allow_raster_opt,
-                self.convert_tris_to_rects,
-                #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
-                &self.stats,
-            );
-        } else {
-            draw_paint_job::<8>(
-                self.simd_level,
-                &self.textures,
-                &mut buffer_ref,
-                &clip_rect,
-                &px_mesh,
-                offset,
-                self.allow_raster_opt,
-                self.convert_tris_to_rects,
-                #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
-                &self.stats,
-            );
-        }
-        prim.update_occupied_tiles(self.tiles_dim[0], self.tiles_dim[1]);
-        prim
-    }
-
-    /// Scale a paint job to pixels and hash it: None if there is nothing to draw.
-    fn hash_prim(&self, pixels_per_point: f32, paint_job: PaintJob) -> Option<HashedPrimitive> {
-        let (clip_rect, mesh_min, mesh_max, px_mesh) =
-            self.prim_prepare_px_mesh(pixels_per_point, paint_job)?;
-
-        let rect = DirtyRect::touched(mesh_min, mesh_max, &clip_rect);
-
-        let hash = {
-            let mut hasher = Hash64::new();
-
-            // Where the clip rect cuts it
-            hasher.hash(rect.min_x, rect.min_y);
-            hasher.hash(rect.max_x, rect.max_y);
-            for item in &px_mesh.items {
-                self.hash_item(&mut hasher, item);
-            }
-            hasher.finalize()
-        };
-
-        Some(HashedPrimitive {
-            hash,
-            clip_rect,
-            rect,
-            px_mesh,
-        })
     }
 
     /// What the pixels of an item in pixels depend on, starting with its kind and its length.
@@ -1252,63 +931,6 @@ impl EguiSoftwareRenderInner {
         }
     }
 
-    fn prim_prepare_update<F, P>(
-        &self,
-        cached_primitives: &HashMap<u64, P>,
-        buffer_state_flag: BufferStateFlag,
-        hashed: HashedPrimitive,
-        f: F,
-    ) -> CacheUpdate<P>
-    where
-        F: Fn(&Self, CacheReuse, egui::Rect, PaintJob) -> P + Sync + Send,
-        P: DerefMut<Target = CacheReuse> + Sync + Send,
-    {
-        let HashedPrimitive {
-            hash,
-            clip_rect,
-            rect,
-            px_mesh,
-        } = hashed;
-
-        let width = rect.max_x.saturating_sub(rect.min_x);
-        let height = rect.max_y.saturating_sub(rect.min_y);
-
-        if let Some(cached) = cached_primitives.get(&hash) {
-            let prim = CacheReuse {
-                z_orders: cached.z_orders,
-                rect,
-                seen_this_frame: cached.seen_this_frame.marked(buffer_state_flag),
-                seen_this_or_last_frame: cached.seen_this_or_last_frame.marked(buffer_state_flag),
-                rendered_this_frame: {
-                    if cached.seen_this_or_last_frame.is_true(buffer_state_flag) {
-                        cached.rendered_this_frame.unmarked(buffer_state_flag)
-                    } else {
-                        cached.rendered_this_frame.marked(buffer_state_flag)
-                    }
-                },
-            };
-            CacheUpdate::CacheReuse(hash, prim)
-        } else {
-            if width > 8192 || height > 8192 {
-                // TODO it occasionally tries to make giant buffers in the first couple frames initially for some reason.
-                return CacheUpdate::None;
-            }
-
-            if width == 0 || height == 0 {
-                return CacheUpdate::None;
-            }
-
-            let prim = CacheReuse {
-                z_orders: [0; 3],
-                rect,
-                seen_this_frame: BufferFlags::new().marked(buffer_state_flag),
-                seen_this_or_last_frame: BufferFlags::new().marked(buffer_state_flag),
-                rendered_this_frame: BufferFlags::new().marked(buffer_state_flag),
-            };
-            CacheUpdate::New(hash, f(self, prim, clip_rect, px_mesh))
-        }
-    }
-
     fn prim_prepare_px_mesh(
         &self,
         pixels_per_point: f32,
@@ -1336,368 +958,7 @@ impl EguiSoftwareRenderInner {
         Some((job.clip_rect, mesh_min, mesh_max, job))
     }
 
-    fn render_prims_to_cache<F, P>(
-        &self,
-        cached_primitives: &mut HashMap<u64, P>,
-        buffer_state_flag: BufferStateFlag,
-        paint_jobs: Vec<PaintJob>,
-        pixels_per_point: f32,
-        f: F,
-    ) where
-        F: Fn(&Self, CacheReuse, egui::Rect, PaintJob) -> P + Sync + Send,
-        P: DerefMut<Target = CacheReuse> + Sync + Send,
-    {
-        #[cfg(feature = "raster_stats")]
-        let start = std::time::Instant::now();
-
-        let hash = |paint_job: PaintJob| self.hash_prim(pixels_per_point, paint_job);
-        let prepare = |hashed: HashedPrimitive| {
-            self.prim_prepare_update(cached_primitives, buffer_state_flag, hashed, &f)
-        };
-        // The same primitive several times in the frame, other ones between: each one has its place in the cache
-        let unique = |mut prims: Vec<HashedPrimitive>| {
-            let mut hashes = HashSet::with_capacity_and_hasher(prims.len(), Default::default());
-            for prim in &mut prims {
-                while !hashes.insert(prim.hash) {
-                    let mut hasher = Hash64::new();
-                    hasher.hash_u64(prim.hash);
-                    prim.hash = hasher.finalize();
-                }
-            }
-            prims
-        };
-
-        // Render paint jobs in parallel. The mesh caches only hash and scale them: too little work to share, waking
-        // the threads costs more.
-        #[cfg(feature = "rayon")]
-        let updates: Vec<CacheUpdate<P>> = if self.caching == SoftwareRenderCaching::BlendTiled {
-            let hashed: Vec<_> = paint_jobs.into_par_iter().filter_map(hash).collect();
-            unique(hashed).into_par_iter().map(prepare).collect()
-        } else {
-            let hashed = paint_jobs.into_iter().filter_map(hash).collect();
-            unique(hashed).into_iter().map(prepare).collect()
-        };
-
-        #[cfg(not(feature = "rayon"))]
-        let updates: Vec<CacheUpdate<P>> = {
-            let hashed = paint_jobs.into_iter().filter_map(hash).collect();
-            unique(hashed).into_iter().map(prepare).collect()
-        };
-
-        // The place in the last frame of this buffer of the topmost primitive so far. One that was below it is now
-        // above: it changed, even if its pixels didn't.
-        let mut top = 0;
-        for (z_order, update) in updates.into_iter().enumerate() {
-            let z_order = z_order as u32;
-            match update {
-                CacheUpdate::CacheReuse(hash, mut cache_reuse) => {
-                    let last_z_order = cache_reuse.z_order_mut(buffer_state_flag);
-                    let last = core::mem::replace(last_z_order, z_order);
-                    // Otherwise it wasn't in that frame, and is already drawn
-                    if !cache_reuse.rendered_this_frame.is_true(buffer_state_flag) {
-                        if last < top {
-                            cache_reuse.rendered_this_frame =
-                                cache_reuse.rendered_this_frame.marked(buffer_state_flag);
-                        } else {
-                            top = last;
-                        }
-                    }
-                    let cached_primitive = cached_primitives.get_mut(&hash).expect("existing hash");
-                    *cached_primitive.deref_mut() = cache_reuse;
-                }
-                CacheUpdate::New(hash, mut prim) => {
-                    *prim.z_order_mut(buffer_state_flag) = z_order;
-                    cached_primitives.insert(hash, prim);
-                }
-                CacheUpdate::None => (),
-            }
-        }
-
-        #[cfg(feature = "raster_stats")]
-        {
-            self.stats.render_prims_to_cache.mark(start);
-        }
-    }
-
-    fn render_from_meshcache(
-        &self,
-        sorted_prim_cache: &[&MeshCachedPrimitive],
-        direct_draw_buffer: &mut BufferMutRef,
-        dirty_rect: DirtyRect,
-        is_new_zeroed: bool,
-    ) {
-        #[cfg(feature = "raster_stats")]
-        let start = std::time::Instant::now();
-
-        if !is_new_zeroed {
-            match self.caching {
-                SoftwareRenderCaching::MeshTiled => {
-                    for &dirty_rect in self.dirty_rects.iter() {
-                        direct_draw_buffer.clear_rect(dirty_rect)
-                    }
-                }
-                SoftwareRenderCaching::Mesh => direct_draw_buffer.clear_rect(dirty_rect),
-                _ => unreachable!(),
-            }
-        }
-
-        let mut render_from_meshcache_prim = |prim: &MeshCachedPrimitive, dirty_rect: DirtyRect| {
-            let clip_rect = prim.clip_rect.intersect(dirty_rect.to_egui_rect());
-            let (width, height) = (prim.rect.width(), prim.rect.height());
-            let render_in_low_precision = width > 4096 || height > 4096;
-            if render_in_low_precision {
-                draw_paint_job::<2>(
-                    self.simd_level,
-                    &self.textures,
-                    direct_draw_buffer,
-                    &clip_rect,
-                    &prim.px_mesh,
-                    Vec2::ZERO,
-                    self.allow_raster_opt,
-                    self.convert_tris_to_rects,
-                    #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
-                    &self.stats,
-                );
-            } else {
-                draw_paint_job::<8>(
-                    self.simd_level,
-                    &self.textures,
-                    direct_draw_buffer,
-                    &clip_rect,
-                    &prim.px_mesh,
-                    Vec2::ZERO,
-                    self.allow_raster_opt,
-                    self.convert_tris_to_rects,
-                    #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
-                    &self.stats,
-                );
-            }
-        };
-
-        match self.caching {
-            SoftwareRenderCaching::MeshTiled => {
-                for &prim in sorted_prim_cache {
-                    for dirty_rect in self.dirty_rects.intersections(prim.rect) {
-                        render_from_meshcache_prim(prim, dirty_rect);
-                    }
-                }
-            }
-            SoftwareRenderCaching::Mesh => {
-                for &prim in sorted_prim_cache {
-                    render_from_meshcache_prim(prim, dirty_rect);
-                }
-            }
-            _ => unreachable!(),
-        }
-
-        #[cfg(feature = "raster_stats")]
-        {
-            self.stats.render_from_meshcache.mark(start);
-        }
-    }
-
-    fn render_from_tiledcache(
-        &self,
-        sorted_prim_cache: &[&TiledCachedPrimitive],
-        canvas: &mut BufferMutRef,
-        _dirty_rect: DirtyRect,
-        is_new_zeroed: bool,
-    ) {
-        let simd_level = self.simd_level;
-        #[cfg(feature = "raster_stats")]
-        let start = std::time::Instant::now();
-
-        #[cfg(feature = "rayon")]
-        {
-            use rayon::{
-                iter::{IndexedParallelIterator, ParallelIterator},
-                slice::ParallelSliceMut,
-            };
-            // composite rows of tiles in parallel
-
-            let full_height = canvas.height;
-
-            let width = canvas.width;
-            let stride = canvas.stride;
-            let px_per_row_of_tiles = as_usize(stride * TILE_SIZE);
-
-            canvas
-                .data
-                .par_chunks_mut(px_per_row_of_tiles)
-                .enumerate()
-                .for_each(|(tile_row, tile_height_row)| {
-                    // Might be less than TILE_SIZE, the last row possibly ending at `width`
-                    let height = (tile_height_row.len() as u32).div_ceil(stride);
-                    let canvas_tile_row =
-                        &mut BufferMutRef::with_stride(tile_height_row, width, height, stride);
-
-                    let dirty_tile_row_start = tile_row * as_usize(self.tiles_dim[0]);
-                    let dirty_tile_row_end = dirty_tile_row_start + as_usize(self.tiles_dim[0]);
-
-                    let tile_row = tile_row as u32;
-                    self.dirty_tiles
-                        .iter()
-                        .enumerate()
-                        .skip(dirty_tile_row_start)
-                        .take(dirty_tile_row_end)
-                        .filter(|(_, mask)| **mask & Self::DIRTY_TILE_MASK != 0)
-                        .map(|(idx, _)| idx)
-                        .for_each(|tile_idx| {
-                            let tile_idx = tile_idx as u32;
-                            let tile_y = tile_idx / self.tiles_dim[0];
-
-                            if tile_y != tile_row {
-                                return;
-                            }
-                            let canvas_row_offset = tile_row * TILE_SIZE;
-
-                            let tile_x = tile_idx % self.tiles_dim[0];
-
-                            update_canvas_tile(
-                                simd_level,
-                                sorted_prim_cache,
-                                canvas_tile_row,
-                                tile_x,
-                                tile_y,
-                                full_height,
-                                canvas_row_offset,
-                                is_new_zeroed,
-                            );
-                        });
-                });
-        }
-
-        #[cfg(not(feature = "rayon"))]
-        {
-            for tile_idx in self
-                .dirty_tiles
-                .iter()
-                .enumerate()
-                .filter(|(_, mask)| **mask & Self::DIRTY_TILE_MASK != 0)
-                .map(|(idx, _)| idx)
-            {
-                let tile_idx = tile_idx as u32;
-                let tile_x = tile_idx % self.tiles_dim[0];
-                let tile_y = tile_idx / self.tiles_dim[0];
-                let full_height = canvas.height;
-                update_canvas_tile(
-                    simd_level,
-                    sorted_prim_cache,
-                    canvas,
-                    tile_x,
-                    tile_y,
-                    full_height,
-                    0,
-                    is_new_zeroed,
-                );
-            }
-        }
-
-        #[cfg(feature = "raster_stats")]
-        {
-            self.stats.render_from_tiledcache.mark(start);
-        }
-    }
-
-    const DIRTY_TILE_MASK: u8 = 0b00000001;
-    const OCCUPIED_TILE_MASK: u8 = 0b000000010;
-    fn update_dirty_tiles(
-        &mut self,
-        buffer_state_flag: BufferStateFlag,
-        _canvas_rect: DirtyRect,
-        cached_primitives: &HashMap<u64, TiledCachedPrimitive>,
-    ) {
-        #[cfg(feature = "raster_stats")]
-        let start = std::time::Instant::now();
-
-        self.dirty_tiles
-            .resize(as_usize(self.tiles_dim[0] * self.tiles_dim[1]), 0);
-        self.dirty_tiles.fill(0);
-        for prim in cached_primitives
-            .values()
-            .filter(|prim| prim.seen_this_or_last_frame.is_true(buffer_state_flag))
-        {
-            for tile in &prim.occupied_tiles {
-                let mask = &mut self.dirty_tiles
-                    [tile[0] as usize + tile[1] as usize * self.tiles_dim[0] as usize];
-                if !prim.inner.seen_this_frame.is_true(buffer_state_flag)
-                    || prim.inner.rendered_this_frame.is_true(buffer_state_flag)
-                {
-                    *mask |= Self::DIRTY_TILE_MASK;
-                }
-                *mask |= Self::OCCUPIED_TILE_MASK;
-            }
-        }
-
-        #[cfg(feature = "raster_stats")]
-        {
-            self.stats.update_dirty_tiles.mark(start);
-        }
-    }
-
-    /// Compute a non overlapping set of tiled dirty rect from changed primitives rects
-    /// that are within `canvas_rect` bounds
-    fn update_dirty_rects(
-        &mut self,
-        buffer_state_flag: BufferStateFlag,
-        canvas_rect: DirtyRect,
-        cached_primitives: &HashMap<u64, MeshCachedPrimitive>,
-    ) {
-        #[cfg(feature = "raster_stats")]
-        let start = std::time::Instant::now();
-        if self.caching == SoftwareRenderCaching::MeshTiled {
-            self.dirty_rects.set_bboxes(
-                canvas_rect,
-                cached_primitives
-                    .values()
-                    .filter(|prim| prim.changed_this_frame(buffer_state_flag))
-                    .map(|prim| prim.rect),
-            );
-        }
-
-        #[cfg(feature = "raster_stats")]
-        {
-            self.stats.update_dirty_rects.mark(start);
-        }
-    }
-
-    /// Compute the dirty rect from changed primitives rects
-    ///
-    /// Returns a dirty rect that is within `canvas_rect` bounds
-    fn update_dirty_rect<P>(
-        &mut self,
-        buffer_state_flag: BufferStateFlag,
-        canvas_rect: DirtyRect,
-        cached_primitives: &HashMap<u64, P>,
-    ) -> DirtyRect
-    where
-        P: Deref<Target = CacheReuse>,
-    {
-        #[cfg(feature = "raster_stats")]
-        let start = std::time::Instant::now();
-
-        let mut dirty_rect = DirtyRect::new_empty();
-        for prim in cached_primitives
-            .values()
-            .filter(|prim| prim.changed_this_frame(buffer_state_flag))
-        {
-            if let Some(prim_rect) = prim.rect.intersection(canvas_rect) {
-                if dirty_rect.is_empty() {
-                    dirty_rect = prim_rect;
-                } else {
-                    dirty_rect = dirty_rect.union(prim_rect)
-                }
-            }
-        }
-
-        #[cfg(feature = "raster_stats")]
-        {
-            self.stats.update_dirty_rect.mark(start);
-        }
-        dirty_rect
-    }
-
-    /// Hashed with the texture's id for the cache to see its new contents, 0 for a missing one
+    /// Hashed with the texture's id to see its new contents, 0 for a missing one
     fn texture_version(&self, id: egui::TextureId) -> u64 {
         self.textures.get(&id).map_or(0, |texture| texture.version)
     }
@@ -1727,7 +988,7 @@ impl EguiSoftwareRenderInner {
                 let size = delta.image.resolution();
                 if let Some(pos) = delta.pos {
                     if let Some(texture) = self.textures.get_mut(id) {
-                        // New glyphs are added to the font atlas beside those already drawn, whose cache stays valid
+                        // New glyphs are added to the font atlas beside those already drawn, which stay valid
                         if *id != egui::TextureId::default() {
                             texture.version = version;
                         }
@@ -1773,281 +1034,14 @@ fn simd_level() -> Level {
     Level::baseline()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn update_canvas_tile(
-    simd_level: Level,
-    sorted_prim_cache: &[&TiledCachedPrimitive],
-    canvas: &mut BufferMutRef,
-    tile_x: u32,
-    tile_y: u32,
-    full_height: u32,
-    canvas_row_offset: u32,
-    is_new_zeroed: bool,
-) {
-    let tile_x_start = tile_x * TILE_SIZE;
-    let tile_y_start = tile_y * TILE_SIZE;
-    let tile_x_end = (tile_x_start + TILE_SIZE).min(canvas.width);
-    let tile_y_end = (tile_y_start + TILE_SIZE).min(full_height);
-
-    // clear tile
-    if !is_new_zeroed {
-        canvas.clear_rect(DirtyRect {
-            min_x: tile_x_start,
-            min_y: (tile_y_start - canvas_row_offset),
-            max_x: tile_x_end,
-            max_y: (tile_y_end - canvas_row_offset),
-        });
-    }
-
-    let tile_n = [tile_x as u16, tile_y as u16];
-    // redraw cached prims on tile
-    for prim in sorted_prim_cache {
-        if !prim.occupied_tiles.contains(&tile_n) {
-            continue;
-        }
-
-        let mut min_x = prim.inner.rect.min_x;
-        let mut min_y = prim.inner.rect.min_y;
-        let mut max_x = prim.inner.rect.max_x;
-        let mut max_y = prim.inner.rect.max_y;
-
-        min_x = min_x.max(tile_x_start).min(canvas.width);
-        min_y = min_y
-            .max(tile_y_start)
-            .min(canvas.height + canvas_row_offset);
-        max_x = max_x.min(tile_x_end).min(canvas.width);
-        max_y = max_y.min(tile_y_end).min(canvas.height + canvas_row_offset);
-
-        let prim_buf = prim.get_buffer_ref();
-
-        if max_x <= min_x || max_y <= min_y {
-            continue;
-        }
-        let prim_x_min = (min_x - prim.inner.rect.min_x).min(prim_buf.width);
-        let prim_x_max = (max_x - prim.inner.rect.min_x).min(prim_buf.width);
-
-        let get_ranges = |y: u32| -> (Range<usize>, Range<usize>) {
-            let canvas_row_start = (y - canvas_row_offset).min(canvas.height) * canvas.stride;
-            let canvas_start = canvas_row_start + min_x;
-            let canvas_end = canvas_row_start + max_x;
-
-            let prim_y = (y - prim.inner.rect.min_y).min(prim_buf.height);
-            let prim_row_start = prim_y * prim_buf.width;
-            let prim_start = prim_row_start + prim_x_min;
-            let prim_end = prim_row_start + prim_x_max;
-
-            (
-                as_usize(canvas_start)..as_usize(canvas_end),
-                as_usize(prim_start)..as_usize(prim_end),
-            )
-        };
-
-        fearless_simd::dispatch!(simd_level, simd => {
-            for y in min_y..max_y {
-                let (canvas_slice, prim_slice) = get_ranges(y);
-                let src_row = &prim_buf.data[prim_slice];
-                let dst_row = &mut canvas.data[canvas_slice];
-                egui_blend_u8_slice_simd(simd, src_row, dst_row);
-            }
-        });
-    }
-}
-
-/// A paint job in pixels, with its key in the cache.
-struct HashedPrimitive {
-    hash: u64,
-    clip_rect: egui::Rect,
-    /// The pixels it can touch in its clip rect
-    rect: DirtyRect,
-    px_mesh: PaintJob,
-}
-
-enum CacheUpdate<P> {
-    CacheReuse(u64, CacheReuse),
-    New(u64, P),
-    None,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BufferFlags {
-    flags: u8, // up to Buffer #8
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BufferStateFlag {
-    flag: u8,
-}
-
-impl BufferStateFlag {
+impl BufferState {
     /// 0 for the buffer #1
     const fn index(self) -> usize {
-        self.flag.trailing_zeros() as usize
-    }
-}
-
-impl BufferState {
-    #[inline(always)]
-    const fn as_flag(self) -> BufferStateFlag {
-        BufferStateFlag {
-            flag: match self {
-                BufferState::AlwaysBlit | BufferState::AlwaysBlend => 1,
-                BufferState::Buffer1Zeroed | BufferState::Buffer1Incremental => 1,
-                BufferState::Buffer2Zeroed | BufferState::Buffer2Incremental => 2,
-                BufferState::Buffer3Zeroed | BufferState::Buffer3Incremental => 4,
-            },
-        }
-    }
-}
-
-impl BufferFlags {
-    #[inline(always)]
-    const fn new() -> Self {
-        Self { flags: 0 }
-    }
-
-    #[inline(always)]
-    const fn all_false(&self) -> bool {
-        self.flags == 0
-    }
-
-    #[inline(always)]
-    const fn is_true(&self, buffer_state: BufferStateFlag) -> bool {
-        self.flags & buffer_state.flag != 0
-    }
-
-    #[inline(always)]
-    const fn unmark(&mut self, buffer_state: BufferStateFlag) {
-        self.flags &= !buffer_state.flag;
-    }
-
-    #[inline(always)]
-    const fn marked(self, buffer_state: BufferStateFlag) -> Self {
-        Self {
-            flags: self.flags | buffer_state.flag,
-        }
-    }
-    #[inline(always)]
-    const fn unmarked(self, buffer_state: BufferStateFlag) -> Self {
-        Self {
-            flags: self.flags & !buffer_state.flag,
-        }
-    }
-}
-
-/// Common fields to both cached rendering modes
-struct CacheReuse {
-    /// The place among the primitives of the last frame of each buffer
-    z_orders: [u32; 3],
-    rect: DirtyRect,
-    seen_this_or_last_frame: BufferFlags,
-    seen_this_frame: BufferFlags,
-    rendered_this_frame: BufferFlags,
-}
-
-impl CacheReuse {
-    const fn z_order(&self, buffer_state_flag: BufferStateFlag) -> u32 {
-        self.z_orders[buffer_state_flag.index()]
-    }
-
-    const fn z_order_mut(&mut self, buffer_state_flag: BufferStateFlag) -> &mut u32 {
-        &mut self.z_orders[buffer_state_flag.index()]
-    }
-
-    const fn changed_this_frame(&self, buffer_state_flag: BufferStateFlag) -> bool {
-        self.seen_this_or_last_frame.is_true(buffer_state_flag)
-            && (!self.seen_this_frame.is_true(buffer_state_flag)
-                || self.rendered_this_frame.is_true(buffer_state_flag))
-    }
-}
-
-/// A region of cached mesh data that corresponds to a ClippedPrimitive.
-struct MeshCachedPrimitive {
-    inner: CacheReuse,
-    px_mesh: PaintJob,
-    clip_rect: egui::Rect,
-}
-
-impl Deref for MeshCachedPrimitive {
-    type Target = CacheReuse;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for MeshCachedPrimitive {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-/// A region of cached rendered image data that corresponds to a ClippedPrimitive.
-struct TiledCachedPrimitive {
-    inner: CacheReuse,
-    buffer: Vec<[u8; 4]>,
-    occupied_tiles: Vec<[u16; 2]>,
-}
-impl Deref for TiledCachedPrimitive {
-    type Target = CacheReuse;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for TiledCachedPrimitive {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-impl TiledCachedPrimitive {
-    fn get_buffer_ref(&self) -> BufferRef<'_> {
-        BufferRef {
-            data: &self.buffer,
-            width: self.inner.rect.width(),
-            height: self.inner.rect.height(),
-            width_extent: self.inner.rect.width() - 1,
-            height_extent: self.inner.rect.height() - 1,
-        }
-    }
-    fn update_occupied_tiles(&mut self, tiles_wide: u32, tiles_tall: u32) {
-        // list which tiles contain a pixel with that isn't fully transparent (also containing not color info)
-        self.occupied_tiles.clear();
-        let width = self.inner.rect.width();
-        let max_x = self.inner.rect.max_x;
-        let max_y = self.inner.rect.max_y;
-        let first_tile_x = (self.inner.rect.min_x / TILE_SIZE).min(tiles_wide);
-        let first_tile_y = (self.inner.rect.min_y / TILE_SIZE).min(tiles_tall);
-        let last_tile_x = max_x.div_ceil(TILE_SIZE).min(tiles_wide);
-        let last_tile_y = max_y.div_ceil(TILE_SIZE).min(tiles_tall);
-
-        for tile_y in first_tile_y..last_tile_y {
-            let mut px_start_y = (tile_y * TILE_SIZE).max(self.inner.rect.min_y);
-            let mut px_end_y = (px_start_y + TILE_SIZE).min(max_y);
-            px_start_y -= self.inner.rect.min_y;
-            px_end_y -= self.inner.rect.min_y;
-            for tile_x in first_tile_x..last_tile_x {
-                let mut px_start_x = (tile_x * TILE_SIZE).max(self.inner.rect.min_x);
-                let mut px_end_x = (px_start_x + TILE_SIZE).min(max_x);
-                px_start_x -= self.inner.rect.min_x;
-                px_end_x -= self.inner.rect.min_x;
-
-                'px_outer: for y in px_start_y..px_end_y {
-                    for x in px_start_x..px_end_x {
-                        // Purposefully panicing when out of bounds. If it's out of bounds then the math is wrong and
-                        // the tile is not being calculated correctly.
-                        let offset = as_usize(x + y * width);
-                        if u32::from_le_bytes(self.buffer[offset]) > 0 {
-                            self.occupied_tiles.push([tile_x as u16, tile_y as u16]);
-                            break 'px_outer;
-                        }
-                    }
-                }
-            }
+        match self {
+            BufferState::AlwaysBlit | BufferState::AlwaysBlend => 0,
+            BufferState::Buffer1Zeroed | BufferState::Buffer1Incremental => 0,
+            BufferState::Buffer2Zeroed | BufferState::Buffer2Incremental => 1,
+            BufferState::Buffer3Zeroed | BufferState::Buffer3Incremental => 2,
         }
     }
 }
@@ -2128,36 +1122,12 @@ impl<'a> BufferMutRef<'a> {
     }
 }
 
-/// A reference to a slice of image buffer data and corresponding image extents.
-#[derive(Debug)]
-pub struct BufferRef<'a> {
-    pub data: &'a [[u8; 4]],
-    pub width: u32,
-    pub height: u32,
-    pub width_extent: u32,
-    pub height_extent: u32,
-}
-
 /// Lossless cast to usize
 /// Prevent compilation on < 32bits platforms
 #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
 #[inline(always)]
 fn as_usize(v: u32) -> usize {
     v as usize
-}
-
-impl<'a> BufferRef<'a> {
-    #[inline(always)]
-    pub fn get_ref_clamped(&self, x: u32, y: u32) -> &[u8; 4] {
-        let x = x.min(self.width_extent);
-        let y = y.min(self.height_extent);
-        &self.data[as_usize(x + y * self.width)]
-    }
-
-    #[inline(always)]
-    pub fn get_ref(&self, x: u32, y: u32) -> &[u8; 4] {
-        &self.data[as_usize(x + y * self.width)]
-    }
 }
 
 #[allow(dead_code)]
@@ -2200,7 +1170,8 @@ fn draw_rect_border_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::format;
+    use alloc::{format, vec};
+    use egui::vec2;
 
     /// Windows minimizes a window to an empty one, drawn as a single pixel, while egui keeps the layout of the size
     /// before: the same primitives, in fewer tiles.
@@ -2237,13 +1208,7 @@ mod tests {
             pixels
         }
         let new = || EguiSoftwareRender::new(ColorFieldOrder::Rgba);
-        for caching in [
-            SoftwareRenderCaching::BlendTiled,
-            SoftwareRenderCaching::MeshTiled,
-            SoftwareRenderCaching::Mesh,
-            SoftwareRenderCaching::Tiles,
-            SoftwareRenderCaching::Direct,
-        ] {
+        for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
             let (red, blue) = (egui::Color32::RED, egui::Color32::BLUE);
             let mut renderer = new().with_caching(caching);
             let shown = frame(&mut renderer, SIZE, red);
@@ -2265,13 +1230,7 @@ mod tests {
         const SIZE: u32 = 256;
         let ctx = egui::Context::default();
         let mut failures = Vec::new();
-        for caching in [
-            SoftwareRenderCaching::BlendTiled,
-            SoftwareRenderCaching::MeshTiled,
-            SoftwareRenderCaching::Mesh,
-            SoftwareRenderCaching::Tiles,
-            SoftwareRenderCaching::Direct,
-        ] {
+        for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
             for always_blit in [false, true] {
                 let new = || EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching);
                 let mut renderer = new();
@@ -2410,13 +1369,7 @@ mod tests {
     fn always_blit_redraws_a_stale_canvas() {
         let canvas = square(0.0, 0.0, 256.0);
         let ctx = egui::Context::default();
-        for caching in [
-            SoftwareRenderCaching::BlendTiled,
-            SoftwareRenderCaching::MeshTiled,
-            SoftwareRenderCaching::Mesh,
-            SoftwareRenderCaching::Tiles,
-            SoftwareRenderCaching::Direct,
-        ] {
+        for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
             let draw = |renderer: &mut EguiSoftwareRender, state, (width, height), x| {
                 let shape =
                     egui::Shape::rect_filled(square(x, 10.0, 20.0), 0.0, egui::Color32::RED);
@@ -2555,13 +1508,7 @@ mod tests {
             )
         };
         let other = shape(square(100.0, 100.0, 20.0), egui::Color32::BLUE);
-        for caching in [
-            SoftwareRenderCaching::BlendTiled,
-            SoftwareRenderCaching::MeshTiled,
-            SoftwareRenderCaching::Mesh,
-            SoftwareRenderCaching::Tiles,
-            SoftwareRenderCaching::Direct,
-        ] {
+        for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
             let mut pixels = vec![[0; 4]; 128 * 128];
             EguiSoftwareRender::new(ColorFieldOrder::Rgba)
                 .with_caching(caching)

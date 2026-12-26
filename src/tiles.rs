@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use egui::Vec2;
 
 use crate::{
-    BufferMutRef, BufferStateFlag, DirtyRect, EguiSoftwareRenderInner, TILE_SIZE, as_usize,
+    BufferMutRef, DirtyRect, EguiSoftwareRenderInner, TILE_SIZE, as_usize,
     hash::Hash64,
     job::{JobItem, PaintJob},
     render::draw_item,
@@ -59,11 +59,14 @@ impl TileRender {
         &mut self,
         inner: &EguiSoftwareRenderInner,
         canvas: DirtyRect,
-        flag: BufferStateFlag,
+        buffer_index: usize,
         is_new_zeroed: bool,
         paint_jobs: Vec<PaintJob>,
         pixels_per_point: f32,
     ) -> DirtyRect {
+        #[cfg(feature = "raster_stats")]
+        let start = std::time::Instant::now();
+
         self.tiles_wide = canvas.max_x.div_ceil(TILE_SIZE);
         let tiles_tall = canvas.max_y.div_ceil(TILE_SIZE);
         self.hashes.clear();
@@ -108,7 +111,7 @@ impl TileRender {
             }
         }
 
-        let buffer = &mut self.buffers[flag.index()];
+        let buffer = &mut self.buffers[buffer_index];
         let size = [canvas.max_x, canvas.max_y];
         self.dirty.clear();
         if is_new_zeroed || buffer.size != size {
@@ -120,10 +123,15 @@ impl TileRender {
         buffer.size = size;
         buffer.hashes.clone_from(&self.hashes);
 
-        self.dirty_rects(canvas)
+        let damage = self
+            .dirty_rects(canvas)
             .into_iter()
             .reduce(|a, b| a.union(b))
-            .unwrap_or(DirtyRect::new_empty())
+            .unwrap_or(DirtyRect::new_empty());
+
+        #[cfg(feature = "raster_stats")]
+        inner.stats.prepare_tiles.mark(start);
+        damage
     }
 
     /// Draw all the tiles of `redraw` too.
