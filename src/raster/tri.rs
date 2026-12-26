@@ -56,11 +56,8 @@ fn draw_tri_impl<
         Default::default()
     };
 
-    let mut vert_uv_stepper = if vert_uvs_vary {
-        stepper.attr(&draw.uv, sp_inv_area)
-    } else {
-        Default::default()
-    };
+    // Rounding errors would move the edges of the texels with the clip rect
+    let exact_uv = stepper.exact_attr(&draw.uv, sp_inv_area);
 
     let max_cols = ss_max.x - ss_min.x;
 
@@ -68,16 +65,10 @@ fn draw_tri_impl<
         if vert_col_vary {
             vert_col_stepper.row_start();
         }
-        if vert_uvs_vary {
-            vert_uv_stepper.row_start();
-        }
 
         if let Some((start, end)) = span_stepper.row_span(max_cols) {
             if vert_col_vary {
                 vert_col_stepper.attr += vert_col_stepper.step_x * start as f32;
-            }
-            if vert_uvs_vary {
-                vert_uv_stepper.attr += vert_uv_stepper.step_x * start as f32;
             }
             let ss_start = (ss_min.x + start) as u32;
             let ss_end = (ss_min.x + end) as u32;
@@ -104,10 +95,12 @@ fn draw_tri_impl<
                     egui_blend_u8_slice_one_src_simd(simd, draw.const_tri_color_u8x4, dst)
                 }
             } else {
+                let mut uvs = exact_uv.row(start, ss_y - ss_min.y);
                 for ss_x in ss_start..ss_end {
                     let src = if vert_uvs_vary || vert_col_vary {
                         let tex_color = if vert_uvs_vary {
-                            texture.sample_bilinear(simd, vert_uv_stepper.attr)
+                            let uv = uvs.next().expect("endless");
+                            texture.sample_bilinear(simd, uv)
                         } else {
                             draw.const_tex_color_u8x4
                         };
@@ -129,9 +122,6 @@ fn draw_tri_impl<
                     if vert_col_vary {
                         vert_col_stepper.col_step();
                     }
-                    if vert_uvs_vary {
-                        vert_uv_stepper.col_step();
-                    }
                 }
             }
         };
@@ -139,9 +129,6 @@ fn draw_tri_impl<
         span_stepper.row_step();
         if vert_col_vary {
             vert_col_stepper.row_step();
-        }
-        if vert_uvs_vary {
-            vert_uv_stepper.row_step();
         }
     }
 }

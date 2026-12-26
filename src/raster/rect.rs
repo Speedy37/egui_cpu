@@ -78,7 +78,7 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
         }
     } else {
         // TODO could another level of constify make this cleaner (const use_nearest_sampling?)
-        let mut min_uv = vec2(
+        let min_uv = vec2(
             draw.uv[0].x.min(draw.uv[1].x).min(draw.uv[2].x),
             draw.uv[0].y.min(draw.uv[1].y).min(draw.uv[2].y),
         );
@@ -88,10 +88,12 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
         );
 
         let uv_step = (max_uv - min_uv) / (tri_max - tri_min);
-        // At the center of the first pixel, after the clip
-        min_uv += uv_step * (vec2(min_x as f32 + 0.5, min_y as f32 + 0.5) - tri_min);
+        // At the center of a pixel: not stepped from the first one, the rounding errors would move the edges of the
+        // texels with the clip rect
+        let uv_at =
+            |x: u32, y: u32| min_uv + uv_step * (vec2(x as f32 + 0.5, y as f32 + 0.5) - tri_min);
 
-        let ts_min = min_uv * texture.fsize;
+        let ts_min = uv_at(min_x, min_y) * texture.fsize;
         let ts_max = max_uv * texture.fsize;
 
         let use_nearest_sampling = {
@@ -135,18 +137,14 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
             // We don't have a fast path for that and are falling back to the more general solution below.
             // This would be (use_nearest_sampling && !no_texture_wrap_or_overflow) which at least never occurs in the
             // demo as far as I can tell
-            let mut uv = min_uv;
             for y in min_y..max_y {
-                uv.x = min_uv.x;
                 let buf_y = y * buffer.stride;
                 for x in min_x..max_x {
-                    let tex_color = texture.sample_bilinear(simd, uv);
+                    let tex_color = texture.sample_bilinear(simd, uv_at(x, y));
                     let pixel = &mut buffer.data[as_usize(x + buf_y)];
                     let src = unorm_mult4x4_simd(simd, draw.const_vert_color_u8x4, tex_color);
                     *pixel = egui_blend_u8_simd(simd, src, *pixel);
-                    uv.x += uv_step.x;
                 }
-                uv.y += uv_step.y;
             }
         }
     };

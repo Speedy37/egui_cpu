@@ -155,6 +155,22 @@ impl SingleStepper {
         self.sp_weight[2] = self.step[2].row + self.bias[2] as i64;
     }
 
+    /// Interpolates an attribute from the exact weights of each pixel, unlike [`Self::attr`]: the same at a pixel
+    /// whatever the clip rect and the pixels drawn before. Before any step, as [`Self::attr`].
+    #[inline(always)]
+    pub fn exact_attr<T>(&self, attr: &[T; 3], sp_inv_area: f32) -> ExactAttribute<T>
+    where
+        T: Copy + Add<Output = T> + Sub<Output = T> + Mul<f32, Output = T>,
+    {
+        ExactAttribute {
+            base: attr[2],
+            rel: [attr[0] - attr[2], attr[1] - attr[2]],
+            sp_inv_area,
+            row: [self.step[0].row, self.step[1].row],
+            step: [self.step[0].step, self.step[1].step],
+        }
+    }
+
     /// Generate stepper for float attribute (like vertex UVs or vertex colors)
     /// Depends on SingleStepper's initial state. Make sure to run before using SingleStepper::row_step() or
     /// SingleStepper::col_step()
@@ -240,5 +256,34 @@ where
     #[inline(always)]
     pub fn row_start(&mut self) {
         self.attr = self.base + self.row;
+    }
+}
+
+/// See [`SingleStepper::exact_attr`]
+pub struct ExactAttribute<T> {
+    base: T,
+    rel: [T; 2],
+    sp_inv_area: f32,
+    /// The weights of the first pixel
+    row: [i64; 2],
+    step: [I64Vec2; 2],
+}
+
+impl<T> ExactAttribute<T>
+where
+    T: Copy + Add<Output = T> + Mul<f32, Output = T>,
+{
+    /// The attribute of the pixels of a row, from `x` columns and `y` rows after the first pixel. The weights are
+    /// integers: stepping them doesn't round.
+    #[inline(always)]
+    pub fn row(&self, x: i64, y: i64) -> impl Iterator<Item = T> {
+        let mut weights: [i64; 2] =
+            core::array::from_fn(|i| self.row[i] + self.step[i].x * x + self.step[i].y * y);
+        core::iter::repeat_with(move || {
+            let [w0, w1] = weights.map(|w| w as f32 * self.sp_inv_area);
+            weights[0] += self.step[0].x;
+            weights[1] += self.step[1].x;
+            self.base + (self.rel[0] * w0 + self.rel[1] * w1)
+        })
     }
 }
