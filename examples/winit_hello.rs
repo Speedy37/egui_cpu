@@ -1,4 +1,3 @@
-use egui::vec2;
 use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
 
 struct EguiApp {}
@@ -23,10 +22,12 @@ impl egui_software_backend::App for EguiApp {
 }
 
 fn main() {
-    let settings = SoftwareBackendAppConfiguration::new()
-        .inner_size(Some(vec2(500.0, 300.0)))
-        .resizable(Some(false))
-        .title(Some("Simple example".to_string()));
+    let settings = SoftwareBackendAppConfiguration::new().viewport_builder(
+        egui::ViewportBuilder::default()
+            .with_inner_size([500.0, 300.0])
+            .with_title("Simple example")
+            .with_resizable(false),
+    );
 
     egui_software_backend::run_app_with_software_backend(settings, EguiApp::new)
         //Can fail if winit fails to create the window

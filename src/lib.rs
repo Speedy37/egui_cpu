@@ -25,7 +25,6 @@
 //! ```rust
 //!#[cfg(all(feature = "std", feature = "winit"))]
 //!mod example {
-//!    use egui::vec2;
 //!    use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
 //!
 //!    struct EguiApp {}
@@ -46,9 +45,11 @@
 //!    }
 //!
 //!    fn main() {
-//!        let settings = SoftwareBackendAppConfiguration::new()
-//!            .inner_size(Some(vec2(500.0, 300.0)))
-//!            .title(Some("Simple example".to_string()));
+//!        let settings = SoftwareBackendAppConfiguration::new().viewport_builder(
+//!            egui::ViewportBuilder::default()
+//!                .with_inner_size([500.0, 300.0])
+//!                .with_title("Simple example"),
+//!        );
 //!
 //!        egui_software_backend::run_app_with_software_backend(settings, EguiApp::new)
 //!            //Can fail if winit fails to create the window

@@ -1,4 +1,3 @@
-use egui::Vec2;
 use egui::ViewportCommand;
 use egui_demo_lib::ColorTest;
 use egui_demo_lib::DemoWindows;
@@ -61,9 +60,11 @@ impl egui_software_backend::App for EguiApp {
 }
 
 fn main() {
-    let settings = SoftwareBackendAppConfiguration::new()
-        .inner_size(Some(Vec2::new(1600.0, 900.0)))
-        .title(Some(String::from("egui software backend")));
+    let settings = SoftwareBackendAppConfiguration::new().viewport_builder(
+        egui::ViewportBuilder::default()
+            .with_inner_size([1600.0, 900.0])
+            .with_title("egui software backend"),
+    );
 
     egui_software_backend::run_app_with_software_backend(settings, EguiApp::new)
         //Can fail if winit fails to create the window

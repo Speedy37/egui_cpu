@@ -192,10 +192,12 @@ impl egui_software_backend::App for EguiApp {
 }
 
 fn main() {
-    let settings = SoftwareBackendAppConfiguration::new()
-        .inner_size(Some(Vec2::new(500f32, 300f32)))
-        .resizable(Some(false))
-        .title(Some("Viewport Command Tester".to_string()));
+    let settings = SoftwareBackendAppConfiguration::new().viewport_builder(
+        egui::ViewportBuilder::default()
+            .with_inner_size([500.0, 300.0])
+            .with_title("Viewport Command Tester")
+            .with_resizable(false),
+    );
 
     if std::env::var("USE_EFRAME").unwrap_or_default() == "true" {
         eprintln!("WILL RUN USING EFRAME");
