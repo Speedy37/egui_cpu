@@ -14,6 +14,7 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::vec;
 use std::vec::Vec;
 use winit::application::ApplicationHandler;
 use winit::event::{Event, WindowEvent};
@@ -744,21 +745,19 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 
                 if !screenshots.is_empty() {
                     // Even without any change there must be a buffer to read, with all its pixels.
-                    damage = DirtyRect {
+                    damage = vec![DirtyRect {
                         min_x: 0,
                         min_y: 0,
                         max_x: width,
                         max_y: height,
-                    };
+                    }];
                 }
 
                 if !damage.is_empty() {
-                    let damage = pixel_surface::Rect::new(
-                        damage.min_x,
-                        damage.min_y,
-                        damage.width(),
-                        damage.height(),
-                    );
+                    let damage: pixel_surface::Region = damage
+                        .into_iter()
+                        .map(|r| pixel_surface::Rect::new(r.min_x, r.min_y, r.width(), r.height()))
+                        .collect();
                     let Some(mut frame) =
                         self.surface
                             .begin()
@@ -770,7 +769,12 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                         return Ok(());
                     };
                     // What changed since this buffer was last shown, before this frame.
-                    let missed = frame.missed().bounds();
+                    let missed = frame.missed().into_iter().map(|r| DirtyRect {
+                        min_x: r.x,
+                        min_y: r.y,
+                        max_x: r.right(),
+                        max_y: r.bottom(),
+                    });
                     let stride = frame.stride();
                     self.renderer.draw(
                         &mut BufferMutRef::with_stride(
@@ -779,12 +783,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                             height,
                             stride,
                         ),
-                        DirtyRect {
-                            min_x: missed.x,
-                            min_y: missed.y,
-                            max_x: missed.right(),
-                            max_y: missed.bottom(),
-                        },
+                        missed,
                     );
 
                     let image = (!screenshots.is_empty()).then(|| {

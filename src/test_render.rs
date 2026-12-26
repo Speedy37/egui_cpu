@@ -29,7 +29,7 @@ pub struct EguiSoftwareTestRender {
     buffers: [Vec<[u8; 4]>; SWAP_CHAIN_BUFFERS],
     counter: usize,
     /// The damage of the last frames, most recent last, for [`EguiSoftwareTestRenderMode::SwapChain`].
-    damages: Vec<DirtyRect>,
+    damages: Vec<Vec<DirtyRect>>,
     renderer: EguiSoftwareRender,
 }
 
@@ -119,19 +119,14 @@ impl EguiSoftwareTestRender {
         // The frames since this buffer was last shown, before this one.
         let count = SWAP_CHAIN_BUFFERS - 1;
         let missed = if resized || self.damages.len() < count {
-            DirtyRect {
+            vec![DirtyRect {
                 min_x: 0,
                 min_y: 0,
                 max_x: width,
                 max_y: height,
-            }
+            }]
         } else {
-            self.damages[self.damages.len() - count..]
-                .iter()
-                .copied()
-                .filter(|d| !d.is_empty())
-                .reduce(|a, b| a.union(b))
-                .unwrap_or(DirtyRect::new_empty())
+            self.damages[self.damages.len() - count..].concat()
         };
         self.damages.push(damage);
         self.renderer.draw(

@@ -3,7 +3,7 @@ use egui_demo_lib::ColorTest;
 use egui_software_backend::{
     BufferMutRef, ColorFieldOrder, DirtyRect, EguiSoftwareRender, SoftwareRenderCaching,
 };
-use pixel_surface::{Alpha, Rect, Surface};
+use pixel_surface::{Alpha, Rect, Region, Surface};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use winit::event::{Event, WindowEvent};
@@ -227,17 +227,24 @@ fn main() {
                         &mut full_output,
                     );
                     let mut draw_time = start.elapsed();
-                    let changed = damage.width() as f32 * damage.height() as f32
-                        / (width as f32 * height as f32);
+                    let changed: u32 = damage.iter().map(|r| r.width() * r.height()).sum();
+                    let changed = changed as f32 / (width as f32 * height as f32);
                     if !damage.is_empty() {
-                        let damage =
-                            Rect::new(damage.min_x, damage.min_y, damage.width(), damage.height());
+                        let damage: Region = damage
+                            .into_iter()
+                            .map(|r| Rect::new(r.min_x, r.min_y, r.width(), r.height()))
+                            .collect();
                         let Some(mut frame) = app.surface.begin().unwrap() else {
                             // No buffer to draw in for now: the next frame will have the changes of this one.
                             window.request_redraw();
                             return;
                         };
-                        let missed = frame.missed().bounds();
+                        let missed = frame.missed().into_iter().map(|r| DirtyRect {
+                            min_x: r.x,
+                            min_y: r.y,
+                            max_x: r.right(),
+                            max_y: r.bottom(),
+                        });
                         let stride = frame.stride();
                         let start = Instant::now();
                         egui_software_render.draw(
@@ -247,12 +254,7 @@ fn main() {
                                 height,
                                 stride,
                             ),
-                            DirtyRect {
-                                min_x: missed.x,
-                                min_y: missed.y,
-                                max_x: missed.right(),
-                                max_y: missed.bottom(),
-                            },
+                            missed,
                         );
                         draw_time += start.elapsed();
                         frame.present(damage).unwrap();

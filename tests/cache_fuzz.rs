@@ -235,15 +235,7 @@ fn edit(rng: &mut Rng, items: &mut Vec<Item>, textures: &mut [TextureHandle]) ->
 struct Buffer {
     pixels: Vec<[u8; 4]>,
     /// What changed since the last frame drawn in it, before the current one.
-    missed: DirtyRect,
-}
-
-fn union(a: DirtyRect, b: DirtyRect) -> DirtyRect {
-    match (a.is_empty(), b.is_empty()) {
-        (true, _) => b,
-        (_, true) => a,
-        _ => a.union(b),
-    }
+    missed: Vec<DirtyRect>,
 }
 
 /// How a frame is drawn.
@@ -277,12 +269,12 @@ fn fuzz(caching: SoftwareRenderCaching, always_copy: bool, seed: u32) {
     let new_buffers = |(width, height): (u32, u32)| {
         [[1, 2, 3, 4], [90, 80, 70, 60], [255; 4]].map(|garbage| Buffer {
             pixels: vec![garbage; (width * height) as usize],
-            missed: DirtyRect {
+            missed: vec![DirtyRect {
                 min_x: 0,
                 min_y: 0,
                 max_x: width,
                 max_y: height,
-            },
+            }],
         })
     };
     let mut buffers = new_buffers(size);
@@ -369,9 +361,9 @@ fn fuzz(caching: SoftwareRenderCaching, always_copy: bool, seed: u32) {
                 if state == BufferState::Unknown {
                     new_pixels.fill([9; 4]);
                 }
-                render(&mut new_pixels, state)
+                vec![render(&mut new_pixels, state)]
             }
-            Way::Again => render(&mut buffers[last].pixels, BufferState::LastFrame),
+            Way::Again => vec![render(&mut buffers[last].pixels, BufferState::LastFrame)],
             Way::SwapChain(_) | Way::Skipped => renderer.prepare(
                 [width, height],
                 &ctx,
@@ -390,17 +382,17 @@ fn fuzz(caching: SoftwareRenderCaching, always_copy: bool, seed: u32) {
             let buffer = &mut buffers[index];
             renderer.draw(
                 &mut BufferMutRef::new(&mut buffer.pixels, width, height),
-                buffer.missed,
+                buffer.missed.iter().copied(),
             );
             last = index;
         }
         for buffer in &mut buffers {
-            buffer.missed = union(buffer.missed, damage);
+            buffer.missed.extend(&damage);
         }
         let pixels = if let Way::New(_) = way {
             &new_pixels
         } else {
-            buffers[last].missed = DirtyRect::new_empty();
+            buffers[last].missed.clear();
             &buffers[last].pixels
         };
 

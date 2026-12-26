@@ -48,7 +48,7 @@ pub(crate) struct TileRender {
 }
 
 impl TileRender {
-    /// Takes the commands of the frame, and returns the bounds of the tiles that changed since the last frame: all of
+    /// Takes the commands of the frame, and returns the rects of the tiles that changed since the last frame: all of
     /// them with `redraw_all`.
     pub fn prepare(
         &mut self,
@@ -57,7 +57,7 @@ impl TileRender {
         redraw_all: bool,
         paint_jobs: Vec<PaintJob>,
         pixels_per_point: f32,
-    ) -> DirtyRect {
+    ) -> Vec<DirtyRect> {
         #[cfg(feature = "raster_stats")]
         let start = std::time::Instant::now();
 
@@ -120,11 +120,7 @@ impl TileRender {
         }
         self.size = size;
 
-        let damage = self
-            .dirty_rects(canvas)
-            .into_iter()
-            .reduce(|a, b| a.union(b))
-            .unwrap_or(DirtyRect::new_empty());
+        let damage = self.dirty_rects(canvas);
 
         #[cfg(feature = "raster_stats")]
         inner.stats.prepare_tiles.mark(start);

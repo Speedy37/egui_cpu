@@ -77,7 +77,7 @@ use core::ops::Range;
 #[cfg(feature = "raster_stats")]
 use std::sync::Arc;
 
-use alloc::{borrow::Cow, vec::Vec};
+use alloc::{borrow::Cow, vec, vec::Vec};
 
 use ahash::HashMap;
 use egui::Vec2;
@@ -347,7 +347,7 @@ impl EguiSoftwareRender {
             ..*buffer_ref
         };
 
-        let mut dirty_rect = self.prepare_impl(
+        let damage = self.prepare_impl(
             render_buffer.width,
             render_buffer.height,
             redraw_all,
@@ -380,7 +380,7 @@ impl EguiSoftwareRender {
             //^ give the canvas back
             self.canvas_size = Some([buffer_ref.width, buffer_ref.height]);
             // All of `buffer_ref` is written, not only what changed in the canvas
-            dirty_rect = DirtyRect {
+            return DirtyRect {
                 min_x: 0,
                 min_y: 0,
                 max_x: buffer_ref.width,
@@ -388,12 +388,15 @@ impl EguiSoftwareRender {
             };
         }
 
-        dirty_rect
+        damage
+            .into_iter()
+            .reduce(|a, b| a.union(b))
+            .unwrap_or(DirtyRect::new_empty())
     }
 
     /// The first half of [`EguiSoftwareRender::render`], for a buffer that can only be obtained once its damage is
-    /// known: it updates the cache, and returns the rect of the pixels that changed since the previous frame. All of
-    /// them for the first one, or after a resize, [`EguiSoftwareRender::clear_cache`] (to call when the buffers are
+    /// known: it updates the cache, and returns the rects of the pixels that changed since the previous frame, that
+    /// don't overlap: none if it is the same, and all the pixels for the first one, or after a resize, [`EguiSoftwareRender::clear_cache`] (to call when the buffers are
     /// lost) or a frame whose changes were not drawn.
     ///
     /// [`EguiSoftwareRender::draw`] then draws the frame.
@@ -409,13 +412,13 @@ impl EguiSoftwareRender {
         [width, height]: [u32; 2],
         ctx: &egui::Context,
         output: &mut egui::FullOutput,
-    ) -> DirtyRect {
+    ) -> Vec<DirtyRect> {
         // The last frame isn't in the buffers of the caller
         let redraw_all = self.canvas_size.take().is_some();
         let pixels_per_point = output.pixels_per_point;
         let shapes = core::mem::take(&mut output.shapes);
         let paint_jobs = self.inner.tessellate(ctx, shapes, pixels_per_point);
-        let dirty_rect = self.prepare_impl(
+        let damage = self.prepare_impl(
             width,
             height,
             redraw_all,
@@ -424,26 +427,32 @@ impl EguiSoftwareRender {
             pixels_per_point,
         );
         output.textures_delta.clear();
-        dirty_rect
+        damage
     }
 
     /// The second half of [`EguiSoftwareRender::render`]: draws the changes of the frame in `buffer_ref`, and all the
     /// pixels of `missed`.
     ///
-    /// `missed` contains the pixels of `buffer_ref` that are not those of the previous frame: none
-    /// ([`DirtyRect::new_empty`]) for the buffer of the previous frame, the changes of the frames since the last one
+    /// `missed` are rects containing the pixels of `buffer_ref` that are not those of the previous frame: none for the
+    /// buffer of the previous frame, the changes of the frames since the last one
     /// drawn in it for an older buffer of a swap chain, and all of them for a new buffer.
     ///
     /// # Panics
     /// * [`EguiSoftwareRender::prepare`] was not called before
     /// * `buffer_ref` is not of the size given to [`EguiSoftwareRender::prepare`]
-    pub fn draw(&mut self, buffer_ref: &mut BufferMutRef, missed: DirtyRect) {
+    pub fn draw(
+        &mut self,
+        buffer_ref: &mut BufferMutRef,
+        missed: impl IntoIterator<Item = DirtyRect>,
+    ) {
         let canvas = self.prepared.as_ref().expect("prepare before draw").canvas;
         // Direct draws everything.
-        if self.inner.caching == SoftwareRenderCaching::Tiles
-            && let Some(missed) = missed.intersection(canvas)
-        {
-            self.tiles.extend_dirty(missed);
+        if self.inner.caching == SoftwareRenderCaching::Tiles {
+            for missed in missed {
+                if let Some(missed) = missed.intersection(canvas) {
+                    self.tiles.extend_dirty(missed);
+                }
+            }
         }
         self.draw_impl(buffer_ref, false);
     }
@@ -456,14 +465,14 @@ impl EguiSoftwareRender {
         paint_jobs: Vec<PaintJob>,
         textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
-    ) -> DirtyRect {
+    ) -> Vec<DirtyRect> {
         #[cfg(feature = "raster_stats")]
         {
             self.inner.stats = Default::default();
         }
         // A frame prepared but not drawn. Its changes, if any, are missing from the buffers.
         if let Some(prepared) = self.prepared.take() {
-            redraw_all |= !prepared.damage.is_empty();
+            redraw_all |= prepared.changed;
             self.inner.free_textures(&prepared.freed_textures);
         }
         assert!(width > 0);
@@ -482,7 +491,7 @@ impl EguiSoftwareRender {
         let damage = match self.inner.caching {
             SoftwareRenderCaching::Direct => {
                 self.direct_jobs = paint_jobs;
-                canvas
+                vec![canvas]
             }
             SoftwareRenderCaching::Tiles => self.tiles.prepare(
                 &self.inner,
@@ -495,7 +504,7 @@ impl EguiSoftwareRender {
 
         self.prepared = Some(Prepared {
             canvas,
-            damage,
+            changed: !damage.is_empty(),
             freed_textures: textures_delta.free.iter().copied().collect(),
             pixels_per_point,
         });
@@ -543,8 +552,8 @@ impl EguiSoftwareRender {
 struct Prepared {
     /// The whole buffer.
     canvas: DirtyRect,
-    /// The pixels that changed since the previous frame.
-    damage: DirtyRect,
+    /// Some pixels changed since the previous frame.
+    changed: bool,
     /// Freed once the frame is drawn, as its shapes may still use them.
     freed_textures: Vec<egui::TextureId>,
     pixels_per_point: f32,
@@ -922,7 +931,7 @@ fn draw_rect_border_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{format, vec};
+    use alloc::format;
     use egui::vec2;
 
     /// Windows minimizes a window to an empty one, drawn as a single pixel, while egui keeps the layout of the size
@@ -1167,7 +1176,7 @@ mod tests {
         for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
             let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching);
             let mut buffers = [(); 2].map(|()| vec![[9; 4]; as_usize(SIZE * SIZE)]);
-            let mut last_damage = DirtyRect::new_empty();
+            let mut last_damage = Vec::new();
             for (i, (center, corners)) in frames.into_iter().enumerate() {
                 let shapes =
                     [(150.0, center), (10.0, corners), (290.0, corners)].map(|(x, color)| {
@@ -1184,15 +1193,18 @@ mod tests {
                     },
                 );
                 let missed = if i < 2 {
-                    DirtyRect {
+                    vec![DirtyRect {
                         min_x: 0,
                         min_y: 0,
                         max_x: SIZE,
                         max_y: SIZE,
-                    }
+                    }]
                 } else {
                     last_damage
                 };
+                if i == 2 && caching == SoftwareRenderCaching::Tiles {
+                    assert_eq!(damage.len(), 2, "a rect for each corner: {damage:?}");
+                }
                 let pixels = &mut buffers[i % 2];
                 renderer.draw(&mut BufferMutRef::new(pixels, SIZE, SIZE), missed);
                 last_damage = damage;
