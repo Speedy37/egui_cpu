@@ -104,8 +104,10 @@ pub(crate) mod job;
 pub(crate) mod math;
 pub(crate) mod raster;
 pub(crate) mod render;
+/// The detailed timings of the `raster_stats` feature.
 #[cfg(feature = "raster_stats")]
 pub mod stats;
+/// Snapshot tests with [`egui_kittest`], for the `test_render` feature.
 #[cfg(feature = "test_render")]
 pub mod test_render;
 mod tiles;
@@ -122,10 +124,13 @@ pub use winit::{App, AppError, Backend, Config, run_app};
 
 const TILE_SIZE: u32 = 64;
 
+/// The order of the four bytes of a pixel in the buffer.
 #[derive(Copy, Clone, Default)]
 pub enum ColorFieldOrder {
+    /// Red first, as in most image files
     #[default]
     Rgba,
+    /// Blue first, as most windows expect
     Bgra,
 }
 
@@ -244,6 +249,7 @@ impl Renderer {
         self.inner.stats.clone()
     }
 
+    /// Show the detailed timings of the last frame.
     #[cfg(feature = "raster_stats")]
     pub fn display_stats(&self, ui: &mut egui::Ui) {
         self.inner.stats.render(ui);
@@ -778,19 +784,27 @@ fn simd_level() -> Level {
 /// A mutable reference to a slice of image buffer data and corresponding image extents.
 #[derive(Debug)]
 pub struct BufferMutRef<'a> {
+    /// The pixels, row by row, with premultiplied alpha
     pub data: &'a mut [[u8; 4]],
+    /// The width, in pixels
     pub width: u32,
+    /// The height, in pixels
     pub height: u32,
     /// The distance between two rows, in pixels, at least `width`.
     pub stride: u32,
 }
 
 impl<'a> BufferMutRef<'a> {
+    /// A buffer without padding between the rows.
+    ///
+    /// Panics if `width` or `height` is 0, or if `data` is too small.
     pub fn new(data: &'a mut [[u8; 4]], width: u32, height: u32) -> Self {
         Self::with_stride(data, width, height, width)
     }
 
     /// A buffer whose rows are `stride` pixels apart, the last one possibly ending at `width`.
+    ///
+    /// Panics if `width` or `height` is 0, if `stride` is less than `width`, or if `data` is too small.
     pub fn with_stride(data: &'a mut [[u8; 4]], width: u32, height: u32, stride: u32) -> Self {
         assert!(width > 0);
         assert!(height > 0);

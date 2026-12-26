@@ -5,6 +5,7 @@ use image::ImageBuffer;
 
 use crate::{BufferMutRef, BufferState, DirtyRect, Renderer, as_usize};
 
+/// How [`CpuTestRenderer`] calls the renderer and which buffer it draws in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestRenderMode {
     /// With [`BufferState::Unknown`].
@@ -23,6 +24,7 @@ pub enum TestRenderMode {
 const SWAP_CHAIN_PADDING: u32 = 7;
 const SWAP_CHAIN_BUFFERS: usize = 3;
 
+/// Draws the snapshots of [`egui_kittest`] with a [`Renderer`].
 pub struct CpuTestRenderer {
     mode: TestRenderMode,
     /// Only the first one without a swap chain.
@@ -34,6 +36,7 @@ pub struct CpuTestRenderer {
 }
 
 impl CpuTestRenderer {
+    /// The images are RGBA: `renderer` must use [`ColorFieldOrder::Rgba`](crate::ColorFieldOrder::Rgba).
     pub fn new(mode: TestRenderMode, renderer: Renderer) -> Self {
         Self {
             mode,

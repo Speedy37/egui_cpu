@@ -25,7 +25,9 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 pub enum AppError {
     /// The pixel buffer of the window, managed by [`pixel_surface`], failed.
     Surface {
+        /// What went wrong
         error: pixel_surface::Error,
+        /// The function that failed
         function: &'static str,
     },
 
@@ -34,7 +36,9 @@ pub enum AppError {
 
     /// The event loop has errored in addition to an error from the software renderer
     SuppressedEventLoop {
+        /// The error of the event loop
         event_loop_error: Box<dyn Error>,
+        /// The error that stopped the app
         suppressed: Box<AppError>,
     },
 
@@ -793,6 +797,7 @@ impl Backend {
         self.last_frame_time
     }
 
+    /// Show the detailed timings of the last frame, see [`Renderer::display_stats`].
     #[cfg(feature = "raster_stats")]
     pub fn display_stats(&self, ui: &mut egui::Ui) {
         self.stats.render(ui);

@@ -1,12 +1,18 @@
+/// A rectangle of pixels that changed, or that must be drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirtyRect {
+    /// The first column
     pub min_x: u32,
+    /// The first row
     pub min_y: u32,
+    /// After the last column
     pub max_x: u32,
+    /// After the last row
     pub max_y: u32,
 }
 
 impl DirtyRect {
+    /// A rectangle without any pixel, at the origin.
     pub const fn new_empty() -> Self {
         Self {
             min_x: 0,
@@ -29,15 +35,19 @@ impl DirtyRect {
         }
     }
 
+    /// The number of columns.
     #[inline]
     pub const fn width(self) -> u32 {
         self.max_x - self.min_x
     }
+
+    /// The number of rows.
     #[inline]
     pub const fn height(self) -> u32 {
         self.max_y - self.min_y
     }
 
+    /// The same rectangle for egui, still in pixels: divide it by `pixels_per_point` to get points.
     #[inline]
     pub const fn to_egui_rect(self) -> egui::Rect {
         egui::Rect {
@@ -52,11 +62,13 @@ impl DirtyRect {
         }
     }
 
+    /// Whether it has no pixels.
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.min_x == self.max_x || self.min_y == self.max_y
     }
 
+    /// Whether both have pixels in common. Touching isn't enough.
     #[inline]
     pub const fn intersects(self, other: Self) -> bool {
         self.min_x < other.max_x
@@ -65,6 +77,7 @@ impl DirtyRect {
             && self.max_y > other.min_y
     }
 
+    /// The pixels in both, `None` without any.
     #[inline]
     pub fn intersection(self, other: DirtyRect) -> Option<Self> {
         if self.intersects(other) {
@@ -79,6 +92,7 @@ impl DirtyRect {
         }
     }
 
+    /// The smallest rectangle that contains both, even when one is empty.
     #[inline]
     pub fn union(&self, other: DirtyRect) -> Self {
         Self {
