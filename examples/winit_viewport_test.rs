@@ -2,8 +2,14 @@
 // eframe. Test against eframe with USE_EFRAME=true env var.
 
 use eframe::Frame;
-use egui::{Context, CursorGrab, SystemTheme, Vec2, ViewportCommand, vec2};
+use egui::viewport::{IMEPurpose, ResizeDirection, WindowLevel};
+use egui::{
+    ColorImage, Context, CursorGrab, IconData, SystemTheme, TextureHandle, UserAttentionType, Vec2,
+    ViewportCommand, pos2, vec2,
+};
 use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::Duration;
 
@@ -19,8 +25,9 @@ fn send_viewport_cmd_after(ctx: &Context, secs: u64, cmd: ViewportCommand) {
         .expect("failed to spawn the delayed viewport command thread");
 }
 
-#[derive(Default)]
 struct EguiApp {
+    screenshot: Option<TextureHandle>,
+    screenshots: (Sender<Arc<ColorImage>>, Receiver<Arc<ColorImage>>),
     title_box: String,
     paste_box: String,
     enable_paste_action: bool,
@@ -31,7 +38,141 @@ struct EguiApp {
 impl EguiApp {
     fn new(context: Context) -> Self {
         egui_extras::install_image_loaders(&context);
-        EguiApp::default()
+        EguiApp {
+            screenshot: None,
+            screenshots: channel(),
+            title_box: String::new(),
+            paste_box: String::new(),
+            enable_paste_action: false,
+            cancel_close: false,
+            closes_cancelled: 0,
+        }
+    }
+
+    /// The commands without any state, each sent by a button.
+    fn more_commands(ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
+        let icon = IconData {
+            rgba: [255, 0, 0, 255].repeat(32 * 32),
+            width: 32,
+            height: 32,
+        };
+        for (name, cmd) in [
+            ("Icon(red)", ViewportCommand::Icon(Some(Arc::new(icon)))),
+            ("Icon(None)", ViewportCommand::Icon(None)),
+        ] {
+            if ui.button(name).clicked() {
+                ctx.send_viewport_cmd(cmd);
+            }
+        }
+
+        let buttons = |close, minimized, maximize| ViewportCommand::EnableButtons {
+            close,
+            minimized,
+            maximize,
+        };
+        for cmd in [
+            ViewportCommand::OuterPosition(pos2(100.0, 100.0)),
+            // The limits only show on a resizable window.
+            ViewportCommand::MinInnerSize(vec2(400.0, 250.0)),
+            ViewportCommand::MinInnerSize(Vec2::ZERO),
+            ViewportCommand::MaxInnerSize(vec2(600.0, 600.0)),
+            ViewportCommand::MaxInnerSize(Vec2::INFINITY),
+            ViewportCommand::ResizeIncrements(Some(vec2(50.0, 50.0))),
+            ViewportCommand::ResizeIncrements(None),
+            buttons(false, true, true),
+            buttons(true, false, false),
+            buttons(true, true, true),
+            ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop),
+            ViewportCommand::WindowLevel(WindowLevel::AlwaysOnBottom),
+            ViewportCommand::WindowLevel(WindowLevel::Normal),
+            ViewportCommand::Transparent(true),
+            ViewportCommand::Transparent(false),
+            // The window is missing from screen captures.
+            ViewportCommand::ContentProtected(true),
+            ViewportCommand::ContentProtected(false),
+            ViewportCommand::CursorPosition(pos2(20.0, 20.0)),
+            ViewportCommand::IMEAllowed(true),
+            ViewportCommand::IMEAllowed(false),
+            ViewportCommand::IMEPurpose(IMEPurpose::Password),
+            ViewportCommand::IMEPurpose(IMEPurpose::Normal),
+            ViewportCommand::IMERect(egui::Rect::from_min_size(
+                pos2(100.0, 100.0),
+                vec2(100.0, 20.0),
+            )),
+            ViewportCommand::RequestUserAttention(UserAttentionType::Reset),
+            // Without effect here: the app always runs.
+            ViewportCommand::RequestPaintWhileHidden,
+        ] {
+            if ui.button(format!("{cmd:?}")).clicked() {
+                ctx.send_viewport_cmd(cmd);
+            }
+        }
+
+        // To focus another window before
+        for attention in [
+            UserAttentionType::Critical,
+            UserAttentionType::Informational,
+        ] {
+            let cmd = ViewportCommand::RequestUserAttention(attention);
+            if ui.button(format!("{cmd:?} 3s delay")).clicked() {
+                send_viewport_cmd_after(ctx, 3, cmd);
+            }
+        }
+
+        // Those would be hard to undo by hand
+        for (cmd, undo) in [
+            (
+                ViewportCommand::CursorVisible(false),
+                ViewportCommand::CursorVisible(true),
+            ),
+            (
+                ViewportCommand::MousePassthrough(true),
+                ViewportCommand::MousePassthrough(false),
+            ),
+        ] {
+            if ui
+                .button(format!("{cmd:?} -> Wait 5s -> {undo:?}"))
+                .clicked()
+            {
+                ctx.send_viewport_cmd(cmd);
+                send_viewport_cmd_after(ctx, 5, undo);
+            }
+        }
+
+        let resize = egui::Button::new("BeginResize(SouthEast) (Drag me)");
+        if ui.add(resize.sense(egui::Sense::drag())).drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(ResizeDirection::SouthEast));
+        }
+    }
+
+    fn screenshot(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
+        let screenshot = || {
+            let (sender, repaint) = (self.screenshots.0.clone(), ctx.clone());
+            ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
+                sender.send(image).ok();
+                repaint.request_repaint();
+            }))
+        };
+        if ui.button("Screenshot").clicked() {
+            ctx.send_viewport_cmd(screenshot());
+        }
+        if ui
+            .button("Visible(false) -> Wait 2s -> Screenshot -> Wait 3s -> Visible(true)")
+            .clicked()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            send_viewport_cmd_after(ctx, 2, screenshot());
+            send_viewport_cmd_after(ctx, 5, ViewportCommand::Visible(true));
+        }
+        if let Ok(image) = self.screenshots.1.try_recv() {
+            self.screenshot = Some(ctx.load_texture("screenshot", image, Default::default()));
+        }
+        if let Some(texture) = &self.screenshot {
+            ui.label(format!("{:?}", texture.resolution()));
+            ui.add(egui::Image::new(texture).max_width(300.0));
+        }
     }
 
     fn update(&mut self, ui: &mut egui::Ui) {
@@ -93,6 +234,23 @@ impl EguiApp {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
                     send_viewport_cmd_after(ctx, 5, ViewportCommand::Visible(true));
+                }
+
+                // Fullscreen on that monitor, Fullscreen(false) to leave it.
+                for index in 0..2 {
+                    if ui.button(format!("SetMonitor({index})")).clicked() {
+                        ctx.send_viewport_cmd(ViewportCommand::SetMonitor(index));
+                    }
+                    if ui
+                        .button(format!(
+                            "Visible(false) -> SetMonitor({index}) -> Wait 5s -> Visible(true)"
+                        ))
+                        .clicked()
+                    {
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        ctx.send_viewport_cmd(ViewportCommand::SetMonitor(index));
+                        send_viewport_cmd_after(ctx, 5, ViewportCommand::Visible(true));
+                    }
                 }
 
                 if ui.button("Resizable(false)").clicked() {
@@ -206,6 +364,11 @@ impl EguiApp {
                 if ui.button("Focus 3s delay").clicked() {
                     send_viewport_cmd_after(ctx, 3, ViewportCommand::Focus);
                 }
+
+                ui.separator();
+                Self::more_commands(ui);
+                ui.separator();
+                self.screenshot(ui);
             });
         });
     }
