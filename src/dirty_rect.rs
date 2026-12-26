@@ -62,7 +62,10 @@ impl DirtyRect {
 
     #[inline]
     pub const fn intersects(self, other: Self) -> bool {
-        self.min_x < other.max_x && self.max_x > other.min_x
+        self.min_x < other.max_x
+            && self.max_x > other.min_x
+            && self.min_y < other.max_y
+            && self.max_y > other.min_y
     }
 
     #[inline]
@@ -180,6 +183,36 @@ impl ComputeTiledDirtyRects {
                     }
                 }
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intersection_needs_both_axes() {
+        let rect = |min_x, min_y, max_x, max_y| DirtyRect {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        };
+        let a = rect(10, 10, 20, 20);
+        assert_eq!(
+            a.intersection(rect(15, 5, 30, 12)),
+            Some(rect(15, 10, 20, 12))
+        );
+        // Beside, touching, above and below
+        for other in [
+            rect(30, 10, 40, 20),
+            rect(20, 10, 30, 20),
+            rect(10, 0, 20, 10),
+            rect(10, 30, 20, 40),
+        ] {
+            assert_eq!(a.intersection(other), None);
+            assert_eq!(other.intersection(a), None);
         }
     }
 }
