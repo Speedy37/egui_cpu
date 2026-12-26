@@ -217,15 +217,17 @@ impl EguiSoftwareRender {
         }
     }
 
-    /// If true: attempts to optimize by converting suitable triangle pairs into rectangles for faster rendering.
+    /// For the tests. If true: attempts to optimize by converting suitable triangle pairs into rectangles for faster rendering.
     ///   Things *should* look the same with this set to `true` while rendering faster.
+    #[doc(hidden)]
     pub fn with_convert_tris_to_rects(mut self, set: bool) -> Self {
         self.inner.convert_tris_to_rects = set;
         self
     }
 
-    /// If false: Rasterize everything with triangles, always calculate vertex colors, uvs, use bilinear
+    /// For the tests. If false: Rasterize everything with triangles, always calculate vertex colors, uvs, use bilinear
     ///   everywhere, etc... Things *should* look the same with this set to `true` while rendering faster.
+    #[doc(hidden)]
     pub fn with_allow_raster_opt(mut self, set: bool) -> Self {
         self.inner.allow_raster_opt = set;
         self
@@ -821,8 +823,6 @@ pub struct BufferMutRef<'a> {
     pub height: u32,
     /// The distance between two rows, in pixels, at least `width`.
     pub stride: u32,
-    pub width_extent: u32,
-    pub height_extent: u32,
 }
 
 impl<'a> BufferMutRef<'a> {
@@ -841,13 +841,11 @@ impl<'a> BufferMutRef<'a> {
             width,
             height,
             stride,
-            width_extent: width - 1,
-            height_extent: height - 1,
         }
     }
 
     #[inline(always)]
-    pub fn get_range(&self, start: u32, end: u32, y: u32) -> Range<usize> {
+    pub(crate) fn get_range(&self, start: u32, end: u32, y: u32) -> Range<usize> {
         let row_start = y * self.stride;
         let start = as_usize(row_start + start);
         let end = as_usize(row_start + end);
@@ -855,31 +853,18 @@ impl<'a> BufferMutRef<'a> {
     }
 
     #[inline(always)]
-    pub fn get_span(&self, start: u32, end: u32, y: u32) -> &[[u8; 4]] {
-        let range = self.get_range(start, end, y);
-        &self.data[range]
-    }
-
-    #[inline(always)]
-    pub fn get_mut_span(&mut self, start: u32, end: u32, y: u32) -> &mut [[u8; 4]] {
+    pub(crate) fn get_mut_span(&mut self, start: u32, end: u32, y: u32) -> &mut [[u8; 4]] {
         let range = self.get_range(start, end, y);
         &mut self.data[range]
     }
 
     #[inline(always)]
-    pub fn get_mut_clamped(&mut self, x: u32, y: u32) -> &mut [u8; 4] {
-        let x = x.min(self.width_extent);
-        let y = y.min(self.height_extent);
-        &mut self.data[as_usize(x + y * self.stride)]
-    }
-
-    #[inline(always)]
-    pub fn get_mut(&mut self, x: u32, y: u32) -> &mut [u8; 4] {
+    pub(crate) fn get_mut(&mut self, x: u32, y: u32) -> &mut [u8; 4] {
         &mut self.data[as_usize(x + y * self.stride)]
     }
 
     #[inline]
-    pub fn clear_rect(&mut self, rect: DirtyRect) {
+    pub(crate) fn clear_rect(&mut self, rect: DirtyRect) {
         for y in rect.min_y..rect.max_y {
             let row_start = y * self.stride;
             let start = row_start + rect.min_x;

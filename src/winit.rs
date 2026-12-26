@@ -895,18 +895,6 @@ pub struct SoftwareBackendAppConfiguration {
     /// The underlying egui viewport builder that is used to create the window with winit.
     pub viewport_builder: ViewportBuilder,
 
-    /// If false: Rasterize everything with triangles, always calculate vertex colors, uvs, use bilinear
-    ///   everywhere, etc... Things *should* look the same with this set to `true` while rendering faster.
-    ///
-    /// Default is true!
-    pub allow_raster_opt: bool,
-
-    /// If true: attempts to optimize by converting suitable triangle pairs into rectangles for faster rendering.
-    ///   Things *should* look the same with this set to `true` while rendering faster.
-    ///
-    /// Default is true!
-    pub convert_tris_to_rects: bool,
-
     /// Define the caching mode of the renderer
     ///
     /// Default is [`SoftwareRenderCaching::Tiles`]!
@@ -919,8 +907,6 @@ impl SoftwareBackendAppConfiguration {
         Self {
             // CGA
             viewport_builder: ViewportBuilder::default().with_inner_size([320.0, 200.0]),
-            allow_raster_opt: true,
-            convert_tris_to_rects: true,
             caching: SoftwareRenderCaching::Tiles,
         }
     }
@@ -931,23 +917,6 @@ impl SoftwareBackendAppConfiguration {
         self
     }
 
-    /// If false: Rasterize everything with triangles, always calculate vertex colors, uvs, use bilinear
-    ///   everywhere, etc... Things *should* look the same with this set to `true` while rendering faster.
-    ///
-    /// Default is true!
-    pub const fn allow_raster_opt(mut self, allow_raster_opt: bool) -> Self {
-        self.allow_raster_opt = allow_raster_opt;
-        self
-    }
-
-    /// If true: attempts to optimize by converting suitable triangle pairs into rectangles for faster rendering.
-    ///   Things *should* look the same with this set to `true` while rendering faster.
-    ///
-    /// Default is true!
-    pub const fn convert_tris_to_rects(mut self, convert_tris_to_rects: bool) -> Self {
-        self.convert_tris_to_rects = convert_tris_to_rects;
-        self
-    }
     /// Define the caching mode of the renderer
     ///
     /// Default is [`SoftwareRenderCaching::Tiles`]!
@@ -1004,10 +973,8 @@ pub fn run_app_with_software_backend<T: App>(
     settings: SoftwareBackendAppConfiguration,
     egui_app_factory: impl FnMut(Context) -> T,
 ) -> Result<(), SoftwareBackendAppError> {
-    let egui_software_render = EguiSoftwareRender::new(NATIVE_FORMAT.0)
-        .with_allow_raster_opt(settings.allow_raster_opt)
-        .with_convert_tris_to_rects(settings.convert_tris_to_rects)
-        .with_caching(settings.caching);
+    let egui_software_render =
+        EguiSoftwareRender::new(NATIVE_FORMAT.0).with_caching(settings.caching);
 
     let event_loop: EventLoop<UserEvent> = EventLoop::with_user_event()
         .build()
