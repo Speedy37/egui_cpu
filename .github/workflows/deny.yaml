@@ -6,6 +6,9 @@ on:
   schedule:
     - cron: "0 6 * * 1" # New security problems are found without any commit
 
+permissions:
+  contents: read
+
 jobs:
   cargo-deny:
     name: Security and licences
