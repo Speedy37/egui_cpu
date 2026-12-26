@@ -24,6 +24,8 @@ struct EguiApp {
     title_box: String,
     paste_box: String,
     enable_paste_action: bool,
+    cancel_close: bool,
+    closes_cancelled: u32,
 }
 
 impl EguiApp {
@@ -34,6 +36,10 @@ impl EguiApp {
 
     fn update(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
+        if self.cancel_close && ctx.input(|i| i.viewport().close_requested()) {
+            self.closes_cancelled += 1;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             egui::scroll_area::ScrollArea::both().show(ui, |ui| {
                 if ui
@@ -52,6 +58,26 @@ impl EguiApp {
                 if ui.button("Close").clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
+
+                ui.checkbox(
+                    &mut self.cancel_close,
+                    "CancelClose, also for the close button",
+                );
+                ui.label(format!("Cancelled: {}", self.closes_cancelled));
+
+                ui.collapsing("ViewportInfo", |ui| {
+                    ui.input(|i| i.viewport().clone()).ui(ui);
+                });
+                ui.add(
+                    egui::Slider::from_get_set(0.5..=2.0, |zoom| {
+                        if let Some(zoom) = zoom {
+                            ctx.set_zoom_factor(zoom as f32);
+                        }
+                        ctx.zoom_factor().into()
+                    })
+                    .step_by(0.25)
+                    .text("Zoom, for InnerSize"),
+                );
 
                 if ui.button("Fullscreen(true)").clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
@@ -171,6 +197,12 @@ impl EguiApp {
                 if ui.button("SetTheme(SystemDefault)").clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::SetTheme(SystemTheme::SystemDefault));
                 }
+                if ui
+                    .add(egui::Button::new("StartDrag (Drag me)").sense(egui::Sense::drag()))
+                    .drag_started()
+                {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
                 if ui.button("Focus 3s delay").clicked() {
                     send_viewport_cmd_after(ctx, 3, ViewportCommand::Focus);
                 }
@@ -188,6 +220,10 @@ impl eframe::App for EguiApp {
 impl egui_software_backend::App for EguiApp {
     fn update(&mut self, ctx: &Context, _backend: &mut SoftwareBackend) {
         ctx.root_ui(|ui| EguiApp::update(self, ui));
+    }
+
+    fn on_exit(&mut self, _ctx: &Context) {
+        eprintln!("ON_EXIT");
     }
 }
 

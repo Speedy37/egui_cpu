@@ -2,24 +2,23 @@
 use crate::stats::RenderStats;
 use crate::{BufferMutRef, ColorFieldOrder, DirtyRect, EguiSoftwareRender, SoftwareRenderCaching};
 use egui::{
-    Color32, ColorImage, Context, CursorGrab, ScreenshotCallback, SystemTheme, ViewportBuilder,
-    ViewportCommand, WindowLevel,
+    Color32, ColorImage, Context, ScreenshotCallback, ViewportBuilder, ViewportCommand,
+    ViewportEvent, ViewportId, ViewportInfo,
 };
+use egui_winit::ActionRequested;
 use std::boxed::Box;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::mem;
-use std::num::NonZeroU32;
-use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::vec;
 use std::vec::Vec;
 use winit::application::ApplicationHandler;
-use winit::event::{Event, WindowEvent};
+use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{CursorGrabMode, Fullscreen, Icon, Theme, Window, WindowButtons, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 /// Errors that can occur when using the egui software backend with winit.
 #[derive(Debug)]
@@ -142,15 +141,18 @@ struct RunningEguiAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiA
     renderer: EguiSoftwareRender,
     egui_app_factory: EguiAppFactory,
     egui_app: EguiApp,
-    fullscreen: bool,
+    /// What the app is told about the window
+    viewport_info: ViewportInfo,
     visible: bool,
-    input_events: Vec<egui::Event>,
+    /// The fullscreen mode to restore once the window is visible again: it leaves it to be hidden.
+    hidden_fullscreen: Option<Fullscreen>,
     /// Whether the alpha of the window is ignored
     opaque: bool,
     /// To complete with the next frame
     screenshots: Vec<ScreenshotCallback>,
     /// When to redraw if nothing does before.
     repaint_at: Option<Instant>,
+    last_frame_end: Instant,
 }
 
 impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp> Default
@@ -237,8 +239,19 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         );
 
         let egui_app = (self.egui_app_factory)(self.egui_context.clone());
-        let fullscreen = self.config.viewport_builder.fullscreen.unwrap_or_default();
         let visible = self.config.viewport_builder.visible.unwrap_or(true);
+        let hidden_fullscreen = if visible {
+            None
+        } else {
+            self.window.fullscreen()
+        };
+        let mut viewport_info = ViewportInfo::default();
+        egui_winit::update_viewport_info(
+            &mut viewport_info,
+            &self.egui_context,
+            &self.window,
+            true,
+        );
 
         Ok(RunningEguiAppState {
             config: self.config,
@@ -251,10 +264,12 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             screenshots: Vec::new(),
             egui_winit,
             egui_app,
-            fullscreen,
+            viewport_info,
             visible,
-            input_events: Vec::new(),
-            repaint_at: None,
+            hidden_fullscreen,
+            // Nothing else asks for the first frame of a hidden window.
+            repaint_at: Some(Instant::now()),
+            last_frame_end: Instant::now(),
             last_frame_time: None,
         })
     }
@@ -348,7 +363,7 @@ impl<EguiApp: App, InitSurface: FnMut(Context) -> EguiApp> ApplicationHandler<Us
                         || current_pass_nr == cumulative_pass_nr + 1
                     {
                         // `about_to_wait` follows
-                        state.repaint_at = Some(state.repaint_at.map_or(when, |at| at.min(when)));
+                        state.repaint_before(when);
                     }
                 }
             }
@@ -370,9 +385,7 @@ impl<EguiApp: App, InitSurface: FnMut(Context) -> EguiApp> ApplicationHandler<Us
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
             Self::Running(state) => {
-                if let Err(e) =
-                    state.handle_event(Event::WindowEvent { window_id, event }, event_loop)
-                {
+                if let Err(e) = state.handle_event(window_id, event, event_loop) {
                     *self = Self::Dead(Some(e));
                     event_loop.exit();
                 }
@@ -393,18 +406,9 @@ impl<EguiApp: App, InitSurface: FnMut(Context) -> EguiApp> ApplicationHandler<Us
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
             Self::Running(state) => {
-                if let Err(e) = state.handle_event(Event::AboutToWait, event_loop) {
+                if let Err(e) = state.about_to_wait(event_loop) {
                     *self = Self::Dead(Some(e));
                     event_loop.exit();
-                    return;
-                }
-                match state.repaint_at {
-                    Some(at) if at <= Instant::now() => {
-                        state.repaint_at = None;
-                        state.request_redraw();
-                    }
-                    Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
-                    None => {}
                 }
             }
             Self::Dead(_) => {
@@ -450,391 +454,319 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             window: self.window,
         }
     }
-    pub(crate) fn request_redraw(&self) {
-        self.window.request_redraw();
+    /// Asks for a frame at `when`, or before.
+    fn repaint_before(&mut self, when: Instant) {
+        self.repaint_at = Some(self.repaint_at.map_or(when, |at| at.min(when)));
     }
 
-    /// There is no buffer to draw the prepared frame in, for a hidden window for example: draw another one later.
-    fn skip_frame(&mut self, screenshots: Vec<ScreenshotCallback>) {
-        self.screenshots.splice(0..0, screenshots);
-        let retry_at = Instant::now() + RETRY_DELAY;
-        self.repaint_at = Some(self.repaint_at.map_or(retry_at, |at| at.min(retry_at)));
+    /// Whether the window is not on screen: such a window may never get a `RedrawRequested`, on Windows for example.
+    fn is_hidden(&self) -> bool {
+        !self.visible || self.window.is_minimized() == Some(true)
     }
 
-    pub(crate) fn handle_event(
-        &mut self,
-        event: Event<()>,
-        elwt: &ActiveEventLoop,
-    ) -> Result<(), SoftwareBackendAppError> {
-        let start = Instant::now();
-
+    /// Runs the frame that is due, or waits for the next one.
+    fn about_to_wait(&mut self, elwt: &ActiveEventLoop) -> Result<(), SoftwareBackendAppError> {
         elwt.set_control_flow(ControlFlow::Wait);
 
-        let Event::WindowEvent {
-            window_id,
-            event: window_event,
-        } = event
-        else {
-            return Ok(());
-        };
+        let is_due = |at: Option<Instant>| at.is_some_and(|at| at <= Instant::now());
+
+        if is_due(self.repaint_at) && self.is_hidden() {
+            // Nothing else limits the frame rate of a hidden window.
+            let earliest = self.last_frame_end + HIDDEN_FRAME_DELAY;
+            if earliest <= Instant::now() {
+                self.run_frame(elwt)?;
+            } else {
+                self.repaint_at = Some(earliest);
+            }
+        } else if is_due(self.repaint_at) {
+            self.repaint_at = None;
+            self.window.request_redraw();
+        }
+
+        if let Some(at) = self.repaint_at {
+            elwt.set_control_flow(ControlFlow::WaitUntil(at));
+        }
+        Ok(())
+    }
+
+    fn handle_event(
+        &mut self,
+        window_id: WindowId,
+        event: WindowEvent,
+        elwt: &ActiveEventLoop,
+    ) -> Result<(), SoftwareBackendAppError> {
+        elwt.set_control_flow(ControlFlow::Wait);
 
         if window_id != self.window.id() {
             return Ok(());
         }
 
-        match window_event {
-            WindowEvent::RedrawRequested => {
-                // This frame asks again if it needs another one.
-                self.repaint_at = None;
-
-                let size = self.window.inner_size();
-                let width = NonZeroU32::new(size.width).unwrap_or(ONE_PIXEL);
-                let height = NonZeroU32::new(size.height).unwrap_or(ONE_PIXEL);
-
-                self.surface.resize(width.get(), height.get()).map_err(
-                    SoftwareBackendAppError::surface("pixel_surface::Surface::resize"),
-                )?;
-
-                let mut raw_input = self.egui_winit.take_egui_input(self.window.deref());
-
-                raw_input
-                    .events
-                    .extend_from_slice(self.input_events.as_slice());
-                self.input_events.clear();
-
-                // Those asked for by the previous frames, this one asking for the next one.
-                let screenshots = mem::take(&mut self.screenshots);
-
-                let mut full_output = self.egui_context.run_pass(raw_input, |ctx| {
-                    self.egui_app.update(
-                        ctx,
-                        &mut SoftwareBackend {
-                            last_frame_time: self.last_frame_time,
-                            #[cfg(feature = "raster_stats")]
-                            stats: self.renderer.stats(),
-                        },
-                    );
-
-                    self.egui_context.viewport(|r| {
-                        let mut die = false;
-                        for command in &r.commands {
-                            match command {
-                                ViewportCommand::Close => {
-                                    die = true;
-                                }
-                                ViewportCommand::CancelClose => {
-                                    die = false;
-                                }
-                                ViewportCommand::Title(title) => self.window.set_title(title),
-                                ViewportCommand::Transparent(trans) => {
-                                    self.window.set_transparent(*trans)
-                                }
-                                ViewportCommand::Visible(true) => {
-                                    self.visible = true;
-                                    self.window.set_visible(true);
-                                    if self.fullscreen {
-                                        self.window
-                                            .set_fullscreen(Some(Fullscreen::Borderless(None)));
-                                    } else {
-                                        self.window.set_fullscreen(None);
-                                    }
-                                }
-                                ViewportCommand::Visible(false) => {
-                                    self.visible = false;
-                                    // Needed because otherwise fullscreen mode never works again.
-                                    self.window.set_fullscreen(None);
-
-                                    // Needed because otherwise cursor grab needs to be manually set to none before it
-                                    // can be enabled again
-                                    _ = self.window.set_cursor_grab(CursorGrabMode::None);
-
-                                    self.window.set_visible(false)
-                                }
-                                ViewportCommand::OuterPosition(state) => {
-                                    self.window.set_outer_position(
-                                        winit::dpi::LogicalPosition::new(state.x, state.y),
-                                    );
-                                }
-                                ViewportCommand::InnerSize(state) => {
-                                    _ = self.window.request_inner_size(
-                                        winit::dpi::LogicalSize::new(state.x, state.y),
-                                    );
-                                }
-                                ViewportCommand::MinInnerSize(state) => {
-                                    self.window.set_min_inner_size(Some(
-                                        winit::dpi::LogicalSize::new(state.x, state.y),
-                                    ));
-                                }
-                                ViewportCommand::MaxInnerSize(state) => {
-                                    self.window.set_max_inner_size(Some(
-                                        winit::dpi::LogicalSize::new(state.x, state.y),
-                                    ));
-                                }
-                                ViewportCommand::ResizeIncrements(None) => {
-                                    self.window
-                                        .set_resize_increments::<winit::dpi::LogicalSize<f32>>(
-                                            None,
-                                        );
-                                }
-                                ViewportCommand::ResizeIncrements(Some(state)) => {
-                                    let size = winit::dpi::LogicalSize::new(state.x, state.y);
-                                    self.window.set_resize_increments(Some(size));
-                                }
-                                ViewportCommand::Resizable(state) => {
-                                    self.window.set_resizable(*state);
-                                }
-                                ViewportCommand::EnableButtons {
-                                    close,
-                                    maximize,
-                                    minimized,
-                                } => {
-                                    let mut button_state = WindowButtons::empty();
-                                    if *close {
-                                        button_state.set(WindowButtons::CLOSE, true);
-                                    }
-                                    if *maximize {
-                                        button_state.set(WindowButtons::MAXIMIZE, true);
-                                    }
-                                    if *minimized {
-                                        button_state.set(WindowButtons::MINIMIZE, true);
-                                    }
-
-                                    self.window.set_enabled_buttons(button_state);
-                                }
-                                ViewportCommand::Minimized(state) => {
-                                    self.window.set_minimized(*state);
-                                }
-                                ViewportCommand::Maximized(state) => {
-                                    self.window.set_maximized(*state);
-                                }
-                                ViewportCommand::Fullscreen(false) => {
-                                    self.fullscreen = false;
-                                    if self.visible {
-                                        self.window.set_fullscreen(None)
-                                    }
-                                }
-                                ViewportCommand::Fullscreen(true) => {
-                                    self.fullscreen = true;
-                                    if self.visible {
-                                        self.window
-                                            .set_fullscreen(Some(Fullscreen::Borderless(None)))
-                                    }
-                                }
-                                ViewportCommand::Decorations(dec) => {
-                                    self.window.set_decorations(*dec)
-                                }
-                                ViewportCommand::WindowLevel(WindowLevel::Normal) => {
-                                    self.window
-                                        .set_window_level(winit::window::WindowLevel::Normal);
-                                }
-                                ViewportCommand::WindowLevel(WindowLevel::AlwaysOnBottom) => {
-                                    self.window.set_window_level(
-                                        winit::window::WindowLevel::AlwaysOnBottom,
-                                    );
-                                }
-                                ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop) => {
-                                    self.window
-                                        .set_window_level(winit::window::WindowLevel::AlwaysOnTop);
-                                }
-                                ViewportCommand::Icon(ico) => {
-                                    self.window.set_window_icon(
-                                        ico.as_ref()
-                                            .map(|i| {
-                                                Icon::from_rgba(i.rgba.clone(), i.width, i.height)
-                                                    .ok()
-                                            })
-                                            .unwrap_or(None),
-                                    );
-                                }
-                                ViewportCommand::Focus => self.window.focus_window(),
-                                ViewportCommand::SetTheme(SystemTheme::Dark) => {
-                                    self.window.set_theme(Some(Theme::Dark))
-                                }
-                                ViewportCommand::SetTheme(SystemTheme::Light) => {
-                                    self.window.set_theme(Some(Theme::Light))
-                                }
-                                ViewportCommand::SetTheme(SystemTheme::SystemDefault) => {
-                                    // Winit has no default...
-                                    // we will just use light as that is the default
-                                    // of most operating systems.
-                                    self.window.set_theme(Some(Theme::Light))
-                                }
-
-                                //Wtf, I don't think DXGI, or reading the X11 backbuffer cares about this.
-                                ViewportCommand::ContentProtected(x) => {
-                                    self.window.set_content_protected(*x);
-                                }
-
-                                ViewportCommand::CursorGrab(CursorGrab::Confined) => {
-                                    _ = self.window.set_cursor_grab(CursorGrabMode::Confined);
-                                }
-                                ViewportCommand::CursorGrab(CursorGrab::Locked) => {
-                                    _ = self.window.set_cursor_grab(CursorGrabMode::Locked);
-                                }
-                                ViewportCommand::CursorGrab(CursorGrab::None) => {
-                                    _ = self.window.set_cursor_grab(CursorGrabMode::None);
-                                }
-                                ViewportCommand::CursorVisible(visible) => {
-                                    self.window.set_cursor_visible(*visible);
-                                }
-                                ViewportCommand::RequestCut => {
-                                    self.input_events.push(egui::Event::Cut);
-                                }
-                                ViewportCommand::RequestCopy => {
-                                    self.input_events.push(egui::Event::Copy);
-                                }
-                                ViewportCommand::RequestPaste => {
-                                    if let Some(content) = self.egui_winit.clipboard_text() {
-                                        self.input_events.push(egui::Event::Paste(content));
-                                    }
-                                }
-                                ViewportCommand::MousePassthrough(_) => {
-                                    //UNSUPPORTED
-                                }
-                                ViewportCommand::Screenshot(callback) => {
-                                    self.screenshots.push(callback.clone());
-                                }
-                                ViewportCommand::BeginResize(_) => {
-                                    //UNSUPPORTED
-                                }
-                                ViewportCommand::IMERect(_) => {
-                                    //UNSUPPORTED
-                                }
-                                ViewportCommand::IMEAllowed(_) => {
-                                    //UNSUPPORTED
-                                }
-                                ViewportCommand::IMEPurpose(_) => {
-                                    //UNSUPPORTED
-                                }
-                                ViewportCommand::CursorPosition(_) => {
-                                    //UNSUPPORTED
-                                }
-                                ViewportCommand::RequestUserAttention(_) => {
-                                    //UNSUPPORTED
-                                }
-                                ViewportCommand::StartDrag => {
-                                    //UNSUPPORTED
-                                }
-                                ViewportCommand::SetMonitor(_) => {
-                                    //UNSUPPORTED (YET)
-                                }
-                                ViewportCommand::RequestPaintWhileHidden => {
-                                    //UNSUPPORTED
-                                }
-                            }
-
-                            if die {
-                                self.window.set_visible(false); //I wish eframe did this.
-                                elwt.exit();
-                            }
-                        }
-                    });
-                });
-
-                //Makes the clipboard work.
-                self.egui_winit.handle_platform_output(
-                    self.window.deref(),
-                    core::mem::take(&mut full_output.platform_output),
-                );
-
-                let (width, height) = (width.get(), height.get());
-                // The damage of the frame, first: without any there is no need for a buffer.
-                let mut damage =
-                    self.renderer
-                        .prepare([width, height], &self.egui_context, &mut full_output);
-
-                if !screenshots.is_empty() {
-                    // Even without any change there must be a buffer to read, with all its pixels.
-                    damage = vec![DirtyRect {
-                        min_x: 0,
-                        min_y: 0,
-                        max_x: width,
-                        max_y: height,
-                    }];
-                }
-
-                if !damage.is_empty() {
-                    let damage: pixel_surface::Region = damage
-                        .into_iter()
-                        .map(|r| pixel_surface::Rect::new(r.min_x, r.min_y, r.width(), r.height()))
-                        .collect();
-                    let Some(mut frame) =
-                        self.surface
-                            .begin()
-                            .map_err(SoftwareBackendAppError::surface(
-                                "pixel_surface::Surface::begin",
-                            ))?
-                    else {
-                        self.skip_frame(screenshots);
-                        return Ok(());
-                    };
-                    // What changed since this buffer was last shown, before this frame.
-                    let missed = frame.missed().into_iter().map(|r| DirtyRect {
-                        min_x: r.x,
-                        min_y: r.y,
-                        max_x: r.right(),
-                        max_y: r.bottom(),
-                    });
-                    let stride = frame.stride();
-                    self.renderer.draw(
-                        &mut BufferMutRef::with_stride(
-                            zerocopy::transmute_mut!(frame.pixels_mut()),
-                            width,
-                            height,
-                            stride,
-                        ),
-                        missed,
-                    );
-
-                    let image = (!screenshots.is_empty()).then(|| {
-                        let size = [width as usize, height as usize];
-                        Arc::new(screenshot(
-                            frame.pixels(),
-                            size,
-                            stride as usize,
-                            self.opaque,
-                        ))
-                    });
-
-                    #[cfg(feature = "raster_stats")]
-                    let present_start = std::time::Instant::now();
-                    frame
-                        .present(damage)
-                        .map_err(SoftwareBackendAppError::surface(
-                            "pixel_surface::Frame::present",
-                        ))?;
-                    #[cfg(feature = "raster_stats")]
-                    {
-                        self.renderer.stats().winit_present.mark(present_start);
-                    }
-
-                    if let Some(image) = image {
-                        for callback in screenshots {
-                            callback.complete(image.clone());
-                        }
-                    }
-                }
-
-                self.last_frame_time = Some(start.elapsed());
-            }
-
+        match event {
+            WindowEvent::RedrawRequested => self.run_frame(elwt),
             WindowEvent::CloseRequested => {
-                self.egui_app.on_exit(&self.egui_context);
-                elwt.exit();
+                // The app can cancel it in this frame.
+                self.viewport_info.events.push(ViewportEvent::Close);
+                self.run_frame(elwt)
             }
             _ => {
-                let response = self
-                    .egui_winit
-                    .on_window_event(self.window.deref(), &window_event);
+                if let WindowEvent::Occluded(occluded) = event {
+                    self.viewport_info.occluded = Some(occluded);
+                }
 
+                let response = self.egui_winit.on_window_event(&self.window, &event);
                 if response.repaint {
                     // Redraw when egui says it's necessary (e.g., mouse move, key press):
                     self.window.request_redraw();
+                    // `about_to_wait` runs the frame of a hidden window
+                    self.repaint_before(Instant::now());
                 }
+                Ok(())
             }
-        };
+        }
+    }
 
+    /// Runs the app and draws what changed, or exits if the window was asked to close.
+    fn run_frame(&mut self, elwt: &ActiveEventLoop) -> Result<(), SoftwareBackendAppError> {
+        let start = Instant::now();
+
+        // This frame asks again if it needs another one.
+        self.repaint_at = None;
+
+        let size = self.window.inner_size();
+        let (width, height) = (size.width.max(1), size.height.max(1));
+
+        self.surface
+            .resize(width, height)
+            .map_err(SoftwareBackendAppError::surface(
+                "pixel_surface::Surface::resize",
+            ))?;
+
+        egui_winit::update_viewport_info(
+            &mut self.viewport_info,
+            &self.egui_context,
+            &self.window,
+            false,
+        );
+        if !self.visible {
+            self.viewport_info.fullscreen = Some(self.hidden_fullscreen.is_some());
+        }
+        let viewport_info = self.viewport_info.take();
+        let close_requested = viewport_info.close_requested();
+
+        let mut raw_input = self.egui_winit.take_egui_input(&self.window);
+        raw_input.viewports.insert(ViewportId::ROOT, viewport_info);
+
+        // Those asked for by the previous frames, this one asking for the next one.
+        let screenshots = mem::take(&mut self.screenshots);
+
+        let mut full_output = self.egui_context.run_pass(raw_input, |ctx| {
+            self.egui_app.update(
+                ctx,
+                &mut SoftwareBackend {
+                    last_frame_time: self.last_frame_time,
+                    #[cfg(feature = "raster_stats")]
+                    stats: self.renderer.stats(),
+                },
+            );
+        });
+
+        // Taken from the output: egui and its plugins send some after the app.
+        let commands = full_output
+            .viewport_output
+            .get_mut(&ViewportId::ROOT)
+            .map(|output| mem::take(&mut output.commands))
+            .unwrap_or_default();
+
+        if close_requested && !commands.contains(&ViewportCommand::CancelClose) {
+            // Nothing will draw them.
+            full_output.textures_delta.clear();
+            self.egui_app.on_exit(&self.egui_context);
+            self.window.set_visible(false); //I wish eframe did this.
+            elwt.exit();
+            return Ok(());
+        }
+
+        //Makes the clipboard work.
+        self.egui_winit
+            .handle_platform_output(&self.window, mem::take(&mut full_output.platform_output));
+
+        self.process_commands(commands);
+
+        // The damage of the frame, first: without any there is no need for a buffer.
+        let mut damage =
+            self.renderer
+                .prepare([width, height], &self.egui_context, &mut full_output);
+
+        if !screenshots.is_empty() {
+            // Even without any change there must be a buffer to read, with all its pixels.
+            damage = vec![DirtyRect {
+                min_x: 0,
+                min_y: 0,
+                max_x: width,
+                max_y: height,
+            }];
+        } else if !damage.is_empty() && self.is_hidden() {
+            // Nobody sees it: the next frame that is drawn redraws everything.
+            damage.clear();
+        }
+
+        if !damage.is_empty() {
+            self.draw(damage, [width, height], screenshots)?;
+        }
+
+        self.last_frame_end = Instant::now();
+        self.last_frame_time = Some(self.last_frame_end - start);
         Ok(())
+    }
+
+    /// Draws and shows the prepared frame, then completes the `screenshots` with it.
+    fn draw(
+        &mut self,
+        damage: Vec<DirtyRect>,
+        [width, height]: [u32; 2],
+        screenshots: Vec<ScreenshotCallback>,
+    ) -> Result<(), SoftwareBackendAppError> {
+        let damage: pixel_surface::Region = damage
+            .into_iter()
+            .map(|r| pixel_surface::Rect::new(r.min_x, r.min_y, r.width(), r.height()))
+            .collect();
+        let Some(mut frame) = self
+            .surface
+            .begin()
+            .map_err(SoftwareBackendAppError::surface(
+                "pixel_surface::Surface::begin",
+            ))?
+        else {
+            // There is no buffer to draw in, for a hidden window for example: draw another frame later.
+            self.screenshots.splice(0..0, screenshots);
+            self.repaint_before(Instant::now() + RETRY_DELAY);
+            return Ok(());
+        };
+        // What changed since this buffer was last shown, before this frame.
+        let missed = frame.missed().into_iter().map(|r| DirtyRect {
+            min_x: r.x,
+            min_y: r.y,
+            max_x: r.right(),
+            max_y: r.bottom(),
+        });
+        let stride = frame.stride();
+        self.renderer.draw(
+            &mut BufferMutRef::with_stride(
+                zerocopy::transmute_mut!(frame.pixels_mut()),
+                width,
+                height,
+                stride,
+            ),
+            missed,
+        );
+
+        let image = (!screenshots.is_empty()).then(|| {
+            let size = [width as usize, height as usize];
+            Arc::new(screenshot(
+                frame.pixels(),
+                size,
+                stride as usize,
+                self.opaque,
+            ))
+        });
+
+        #[cfg(feature = "raster_stats")]
+        let present_start = std::time::Instant::now();
+        frame
+            .present(damage)
+            .map_err(SoftwareBackendAppError::surface(
+                "pixel_surface::Frame::present",
+            ))?;
+        #[cfg(feature = "raster_stats")]
+        {
+            self.renderer.stats().winit_present.mark(present_start);
+        }
+
+        if let Some(image) = image {
+            for callback in screenshots {
+                callback.complete(image.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn process_commands(&mut self, commands: Vec<ViewportCommand>) {
+        let mut actions = Vec::new();
+        for command in commands {
+            match command {
+                ViewportCommand::Visible(visible) => self.set_visible(visible),
+                ViewportCommand::Fullscreen(fullscreen) if !self.visible => {
+                    self.hidden_fullscreen = fullscreen.then_some(Fullscreen::Borderless(None));
+                }
+                ViewportCommand::SetMonitor(index) if !self.visible => {
+                    if let Some(monitor) = self.window.available_monitors().nth(index) {
+                        self.hidden_fullscreen = Some(Fullscreen::Borderless(Some(monitor)));
+                    }
+                }
+                command => egui_winit::process_viewport_commands(
+                    &self.egui_context,
+                    &mut self.viewport_info,
+                    [command],
+                    &self.window,
+                    &mut actions,
+                ),
+            }
+        }
+
+        // The next frame gets their events, and those of the window as `Close`.
+        let mut repaint = !self.viewport_info.events.is_empty();
+        for action in actions {
+            repaint = true;
+            let event = match action {
+                ActionRequested::Screenshot(callback) => {
+                    self.screenshots.push(callback);
+                    None
+                }
+                ActionRequested::Cut => Some(egui::Event::Cut),
+                ActionRequested::Copy => Some(egui::Event::Copy),
+                ActionRequested::Paste => self.paste_event(),
+                // The app always runs, and nobody sees what a hidden window would draw.
+                ActionRequested::PaintWhileHidden => None,
+            };
+            self.egui_winit.egui_input_mut().events.extend(event);
+        }
+        if repaint {
+            self.repaint_before(Instant::now());
+        }
+    }
+
+    /// The content of the clipboard: its text, else its image.
+    fn paste_event(&mut self) -> Option<egui::Event> {
+        if let Some(text) = self.egui_winit.clipboard_text() {
+            let text = text.replace("\r\n", "\n");
+            (!text.is_empty()).then_some(egui::Event::Paste(text))
+        } else {
+            let image = self.egui_winit.clipboard_image()?;
+            Some(egui::Event::PasteImage(Arc::new(image)))
+        }
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        if visible == self.visible {
+            return;
+        }
+        self.visible = visible;
+        if visible {
+            self.window.set_visible(true);
+            self.window.set_fullscreen(self.hidden_fullscreen.take());
+            // The window may have lost its pixels.
+            self.renderer.clear_cache();
+        } else {
+            // Needed because otherwise fullscreen mode never works again.
+            self.hidden_fullscreen = self.window.fullscreen();
+            self.window.set_fullscreen(None);
+
+            // Needed because otherwise cursor grab needs to be manually set to none before it
+            // can be enabled again
+            _ = self.window.set_cursor_grab(CursorGrabMode::None);
+
+            self.window.set_visible(false);
+        }
     }
 }
 
@@ -883,8 +815,16 @@ impl SoftwareBackend {
 
 /// Implement this trait to write apps using the optional winit backend similarly to eframe's App.
 pub trait App {
+    /// Called for each frame, to show the UI.
+    ///
+    /// When the window is asked to close, by the user or by [`ViewportCommand::Close`], one more frame runs with
+    /// [`ViewportInfo::close_requested`] set (`ctx.input(|i| i.viewport().close_requested())`).
+    /// Send [`ViewportCommand::CancelClose`] in that frame to keep the window open.
+    ///
+    /// It is also called while the window is hidden or minimized, at most 10 times per second.
     fn update(&mut self, ctx: &Context, software_backend: &mut SoftwareBackend);
 
+    /// Called once, when the window closes, after its last frame.
     fn on_exit(&mut self, _ctx: &Context) {}
 }
 
@@ -934,7 +874,8 @@ impl Default for SoftwareBackendAppConfiguration {
 /// How long to wait after a frame without any buffer to draw it in.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 
-const ONE_PIXEL: NonZeroU32 = NonZeroU32::new(1).unwrap();
+/// The least time between two frames of a hidden window.
+const HIDDEN_FRAME_DELAY: Duration = Duration::from_millis(100);
 
 /// The pixel format of the window buffers, the renderer writing it without conversion.
 #[cfg(not(target_os = "android"))]
