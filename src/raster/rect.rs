@@ -1,4 +1,3 @@
-use constify::constify;
 use egui::{Vec2, vec2};
 use fearless_simd::Simd;
 
@@ -13,24 +12,26 @@ use crate::{
     render::DrawInfo,
 };
 
-#[constify]
+#[inline(always)]
 pub fn draw_rect(
     simd: impl Simd,
     buffer: &mut BufferMutRef,
     texture: &EguiTexture,
     draw: &DrawInfo,
-    #[constify] vert_col_vary: bool,
-    #[constify] vert_uvs_vary: bool,
-    #[constify] alpha_blend: bool,
+    vert_col_vary: bool,
+    vert_uvs_vary: bool,
+    alpha_blend: bool,
 ) {
-    simd.vectorize(|| {
-        draw_rect_impl::<vert_col_vary, vert_uvs_vary, alpha_blend>(simd, buffer, texture, draw)
-    })
+    macro_rules! draw {
+        ($($bools:literal),*) => {
+            simd.vectorize(|| draw_rect_impl::<$($bools),*>(simd, buffer, texture, draw))
+        };
+    }
+    specialize!(draw, vert_col_vary, vert_uvs_vary, alpha_blend)
 }
 
 #[inline]
-#[allow(non_upper_case_globals)]
-fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const alpha_blend: bool>(
+fn draw_rect_impl<const VERT_COL_VARY: bool, const VERT_UVS_VARY: bool, const ALPHA_BLEND: bool>(
     simd: impl Simd,
     buffer: &mut BufferMutRef,
     texture: &EguiTexture,
@@ -62,9 +63,9 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
     let max_x = max_x as u32;
     let max_y = max_y as u32;
 
-    if !vert_uvs_vary && !vert_col_vary {
+    if !VERT_UVS_VARY && !VERT_COL_VARY {
         for y in min_y..max_y {
-            if alpha_blend {
+            if ALPHA_BLEND {
                 egui_blend_u8_slice_one_src_simd(
                     simd,
                     const_tri_color_u8x4,
@@ -77,7 +78,6 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
             }
         }
     } else {
-        // TODO could another level of constify make this cleaner (const use_nearest_sampling?)
         let min_uv = vec2(
             draw.uv[0].x.min(draw.uv[1].x).min(draw.uv[2].x),
             draw.uv[0].y.min(draw.uv[1].y).min(draw.uv[2].y),

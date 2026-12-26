@@ -12,7 +12,6 @@ keywords = ["egui", "raster", "software", "render", "cpu"]
 egui = { version = "0.38", default-features = false }
 # The hash maps of egui, which doesn't re-export them anymore
 ahash = { version = "0.8.12", default-features = false, features = ["no-rng", "std"] }
-constify = { path = "constify", version = "0.0.1"}
 
 rayon = { version = "1.11.0", optional = true }
 log = { version = "0.4.28", optional = true }
@@ -53,9 +52,6 @@ opt-level = 3
 # Enable high optimizations for dependencies
 [profile.dev.package."*"]
 opt-level = 3
-
-[workspace]
-members = ["constify"]
 
 [features]
 default = ["std", "winit"]
@@ -109,15 +105,12 @@ name = "winit_raw"
 path = "examples/winit_raw.rs"
 required-features = ["std"]
 
-[lints]
-workspace = true
-
-[workspace.lints.rust]
+[lints.rust]
 unsafe_code = "deny"
 unused_lifetimes = "warn"
 
 # See also clippy.toml
-[workspace.lints.clippy]
+[lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
 undocumented_unsafe_blocks = "warn"
