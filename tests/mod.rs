@@ -2,6 +2,7 @@
 mod tests {
 
     use std::fmt::Write;
+    use std::sync::{Mutex, PoisonError};
 
     use egui::accesskit::Role;
     use egui::{Vec2, vec2};
@@ -11,6 +12,9 @@ mod tests {
     use image::RgbaImage;
 
     use egui_kittest::{Harness, HarnessBuilder, TestRenderer};
+
+    /// Held while a GPU device exists: the Vulkan loader of Linux can crash when several threads create them.
+    static GPU: Mutex<()> = Mutex::new(());
 
     trait TestApp {
         const RESOLUTION: Vec2;
@@ -162,11 +166,13 @@ mod tests {
         // egui's failed_px_count_thresold default is 0
         for px_per_point in [1.0, 1.0833334, 1.5] {
             // --- Render on GPU
+            let gpu = GPU.lock().unwrap_or_else(PoisonError::into_inner);
             let gpu_render_images = harness_run::<T>(
                 egui_kittest::LazyRenderer::default(),
                 px_per_point,
                 "tests/tmp/gpu_px_per_point",
             );
+            drop(gpu);
 
             for caching_mode in [Caching::Direct, Caching::Tiles] {
                 let failed_px_count_thresold = if px_per_point == 1.5 {
