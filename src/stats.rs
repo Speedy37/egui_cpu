@@ -70,7 +70,6 @@ pub(crate) struct RenderStats {
     pub prepare_tiles: DurationStat,
     pub draw_tiles: DurationStat,
     pub render_direct: DurationStat,
-    pub blit_canvas_to_buffer: DurationStat,
     #[cfg(feature = "winit")]
     pub winit_present: DurationStat,
 }
@@ -186,7 +185,6 @@ impl RenderStats {
                     stat("prepare_tiles", &self.prepare_tiles);
                     stat("draw_tiles", &self.draw_tiles);
                     stat("render_direct", &self.render_direct);
-                    stat("blit_canvas_to_buffer", &self.blit_canvas_to_buffer);
                     #[cfg(feature = "winit")]
                     stat("winit_present", &self.winit_present);
 
