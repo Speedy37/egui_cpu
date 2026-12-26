@@ -117,7 +117,8 @@ pub use dirty_rect::DirtyRect;
 
 #[cfg(feature = "winit")]
 pub use winit::{
-    App, SoftwareBackend, SoftwareBackendAppConfiguration, run_app_with_software_backend,
+    App, SoftwareBackend, SoftwareBackendAppConfiguration, SoftwareBackendAppError,
+    run_app_with_software_backend,
 };
 
 const TILE_SIZE: u32 = 64;
