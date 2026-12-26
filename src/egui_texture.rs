@@ -23,9 +23,6 @@ pub struct EguiTexture {
     pub options: TextureOptions,
     /// Changes with its contents, never the one of another texture
     pub version: u64,
-    /// A copy of `data` for vello, made when it first draws it
-    #[cfg(feature = "vello_cpu")]
-    pub pixmap: std::sync::OnceLock<alloc::sync::Arc<vello_cpu::Pixmap>>,
 }
 
 impl EguiTexture {
@@ -54,8 +51,6 @@ impl EguiTexture {
             options,
             uv_zero_val,
             version,
-            #[cfg(feature = "vello_cpu")]
-            pixmap: Default::default(),
         }
     }
 

@@ -108,8 +108,6 @@ pub mod stats;
 #[cfg(feature = "test_render")]
 pub mod test_render;
 mod tiles;
-#[cfg(feature = "vello_cpu")]
-mod vello;
 
 #[cfg(feature = "winit")]
 mod winit;
@@ -146,19 +144,10 @@ pub enum SoftwareRenderCaching {
     Tiles,
     /// No cache, always redraw the whole frame (slow, for testing mostly)
     Direct,
-    /// Experimental: no cache, the whole frame rasterized by [`vello_cpu`] at every frame.
-    ///
-    /// The shapes are vello paths, anti-aliased by vello instead of egui's feathering. The texts and meshes are
-    /// tessellated by egui without feathering, each quad or triangle filled with its texture and the mean of its
-    /// vertex colors. [`BufferState::AlwaysBlend`] clears the buffer instead of blending over it.
-    #[cfg(feature = "vello_cpu")]
-    VelloCpu,
 }
 
-pub(crate) type Textures = HashMap<egui::TextureId, EguiTexture>;
-
 struct EguiSoftwareRenderInner {
-    textures: Textures,
+    textures: HashMap<egui::TextureId, EguiTexture>,
     /// The last [`EguiTexture::version`] given
     last_texture_version: u64,
     output_field_order: ColorFieldOrder,
@@ -311,11 +300,6 @@ pub struct EguiSoftwareRender {
     /// The paint jobs of [`SoftwareRenderCaching::Direct`], between `prepare` and `draw`.
     direct_jobs: Vec<PaintJob>,
     prepared: Option<Prepared>,
-    #[cfg(feature = "vello_cpu")]
-    vello: Option<vello::VelloRender>,
-    /// The frame of [`SoftwareRenderCaching::VelloCpu`], between `prepare` and `draw`.
-    #[cfg(feature = "vello_cpu")]
-    vello_frame: Option<(egui::Context, Vec<egui::epaint::ClippedShape>)>,
     inner: EguiSoftwareRenderInner,
 }
 
@@ -330,10 +314,6 @@ impl EguiSoftwareRender {
             canvas_size: None,
             direct_jobs: Vec::new(),
             prepared: None,
-            #[cfg(feature = "vello_cpu")]
-            vello: None,
-            #[cfg(feature = "vello_cpu")]
-            vello_frame: None,
             inner: EguiSoftwareRenderInner {
                 textures: Default::default(),
                 last_texture_version: 0,
@@ -390,13 +370,6 @@ impl EguiSoftwareRender {
         }
         self.inner.caching = caching;
         self.clear_cache();
-        #[cfg(feature = "vello_cpu")]
-        {
-            self.vello = None;
-            for texture in self.inner.textures.values_mut() {
-                texture.pixmap = Default::default();
-            }
-        }
     }
 
     /// Clear cache and reclaim memory
@@ -438,21 +411,6 @@ impl EguiSoftwareRender {
         textures_delta: &mut egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> DirtyRect {
-        #[cfg(feature = "vello_cpu")]
-        if self.inner.caching == SoftwareRenderCaching::VelloCpu {
-            let (width, height) = (buffer_ref.width, buffer_ref.height);
-            let damage = self.prepare(
-                width,
-                height,
-                BufferState::Buffer1Zeroed,
-                ctx,
-                shapes,
-                textures_delta,
-                pixels_per_point,
-            );
-            self.draw_impl(buffer_ref, damage, false);
-            return damage;
-        }
         let paint_jobs = self.inner.tessellate(ctx, shapes, pixels_per_point);
         let dirty_rect = self.render_impl(
             buffer_ref,
@@ -586,23 +544,6 @@ impl EguiSoftwareRender {
             "prepare draws in the given buffer, without the internal one"
         );
         self.canvas_size = None;
-        #[cfg(feature = "vello_cpu")]
-        if self.inner.caching == SoftwareRenderCaching::VelloCpu {
-            let order = self.inner.output_field_order;
-            self.vello
-                .get_or_insert_with(|| vello::VelloRender::new(order));
-            self.vello_frame = Some((ctx.clone(), shapes));
-            let damage = self.prepare_impl(
-                width,
-                height,
-                buffer_state,
-                Vec::new(),
-                textures_delta,
-                pixels_per_point,
-            );
-            textures_delta.clear();
-            return damage;
-        }
         let paint_jobs = self.inner.tessellate(ctx, shapes, pixels_per_point);
         let dirty_rect = self.prepare_impl(
             width,
@@ -669,9 +610,6 @@ impl EguiSoftwareRender {
         self.inner.set_textures(textures_delta);
 
         let damage = match self.inner.caching {
-            // Its shapes are kept by `prepare`, it draws everything.
-            #[cfg(feature = "vello_cpu")]
-            SoftwareRenderCaching::VelloCpu => canvas,
             SoftwareRenderCaching::Direct => {
                 self.direct_jobs = paint_jobs;
                 canvas
@@ -704,17 +642,6 @@ impl EguiSoftwareRender {
         );
         if !redraw.is_empty() {
             match self.inner.caching {
-                #[cfg(feature = "vello_cpu")]
-                SoftwareRenderCaching::VelloCpu => {
-                    let (ctx, shapes) = self.vello_frame.take().expect("prepared");
-                    self.vello.as_mut().expect("prepared").draw(
-                        buffer_ref,
-                        &ctx,
-                        &self.inner.textures,
-                        shapes,
-                        prepared.pixels_per_point,
-                    );
-                }
                 SoftwareRenderCaching::Direct => self.inner.render_direct(
                     buffer_ref,
                     is_new_zeroed,
@@ -990,10 +917,6 @@ impl EguiSoftwareRenderInner {
                                     }
                                 };
                             }
-                        }
-                        #[cfg(feature = "vello_cpu")]
-                        {
-                            texture.pixmap = Default::default();
                         }
                     }
                 } else {

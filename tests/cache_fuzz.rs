@@ -379,12 +379,8 @@ fn direct_matches_full_redraws() {
 /// The mode changed while running: each one has the textures set, and updated, while the others were used.
 #[test]
 fn switching_modes_keeps_the_textures() {
-    const MODES: &[SoftwareRenderCaching] = &[
-        SoftwareRenderCaching::Tiles,
-        #[cfg(feature = "vello_cpu")]
-        SoftwareRenderCaching::VelloCpu,
-        SoftwareRenderCaching::Direct,
-    ];
+    const MODES: &[SoftwareRenderCaching] =
+        &[SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct];
     const SIZE: [u32; 2] = [200, 60];
 
     let ctx = Context::default();

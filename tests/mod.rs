@@ -152,60 +152,6 @@ mod tests {
         compare_software_render_with_gpu::<DemoTestApp>()
     }
 
-    /// The experiment of `SoftwareRenderCaching::VelloCpu`: how far it is from the GPU, next to `Direct`.
-    #[cfg(feature = "vello_cpu")]
-    #[test]
-    fn compare_vello_cpu_with_gpu() {
-        compare_vello_cpu_with_gpu_app::<ClipTestApp>("clip");
-        compare_vello_cpu_with_gpu_app::<Issue11TestApp>("issue11");
-        compare_vello_cpu_with_gpu_app::<DemoTestApp>("demo");
-    }
-
-    #[cfg(feature = "vello_cpu")]
-    fn compare_vello_cpu_with_gpu_app<T: TestApp>(app: &str) {
-        let _ = std::fs::create_dir("tests/tmp/");
-        for px_per_point in [1.0, 1.5] {
-            let gpu = harness_run::<T>(
-                egui_kittest::LazyRenderer::default(),
-                px_per_point,
-                &format!("tests/tmp/vello_{app}_gpu_"),
-            );
-            for caching in [
-                SoftwareRenderCaching::Direct,
-                SoftwareRenderCaching::VelloCpu,
-            ] {
-                let renderer = EguiSoftwareTestRender::new(
-                    EguiSoftwareTestRenderMode::AlwaysBlit,
-                    EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching),
-                );
-                let cpu = harness_run::<T>(
-                    renderer,
-                    px_per_point,
-                    &format!("tests/tmp/vello_{app}_{caching:?}_"),
-                );
-                for (frame, (gpu, cpu)) in gpu.iter().zip(&cpu).enumerate() {
-                    let failed = dify(gpu, cpu, 0.6).map_or(0, |(failed, diff)| {
-                        diff.save(format!(
-                            "tests/tmp/vello_{app}_{caching:?}_{px_per_point}_frame{frame}_diff.png"
-                        ))
-                        .unwrap();
-                        failed
-                    });
-                    let total = gpu.width() * gpu.height();
-                    println!(
-                        "{app} dpi {px_per_point} frame {frame} {caching:?}: {failed} of {total} pixels differ ({:.2}%)",
-                        100.0 * failed as f64 / f64::from(total)
-                    );
-                    // Only that it draws the frame: anti-aliased by vello, the edges differ.
-                    assert!(
-                        (failed as f64) < 0.05 * f64::from(total),
-                        "{app} {caching:?}: most of the frame differs"
-                    );
-                }
-            }
-        }
-    }
-
     // Tests many configurations of the cpu software render backend against the GPU implementation.
     // Outputs PNG files with diffs when pixels didn't match and will panic above a certain threshold:
     // (1px for 1.0 px_per_point, 7px for 1.5 px_per_point).

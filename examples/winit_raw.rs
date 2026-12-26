@@ -20,8 +20,6 @@ mod winit_app;
 enum CachingArg {
     Tiles,
     Direct,
-    #[cfg(feature = "vello_cpu")]
-    VelloCpu,
 }
 
 #[derive(FromArgs)]
@@ -43,12 +41,8 @@ struct Args {
 }
 
 /// The modes to choose from while it runs.
-const MODES: &[SoftwareRenderCaching] = &[
-    SoftwareRenderCaching::Tiles,
-    SoftwareRenderCaching::Direct,
-    #[cfg(feature = "vello_cpu")]
-    SoftwareRenderCaching::VelloCpu,
-];
+const MODES: &[SoftwareRenderCaching] =
+    &[SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct];
 
 /// The window to change the mode and see what it costs.
 struct Controls {
@@ -111,8 +105,6 @@ fn main() {
     let caching = match args.caching {
         Some(CachingArg::Tiles) | None => SoftwareRenderCaching::Tiles,
         Some(CachingArg::Direct) => SoftwareRenderCaching::Direct,
-        #[cfg(feature = "vello_cpu")]
-        Some(CachingArg::VelloCpu) => SoftwareRenderCaching::VelloCpu,
     };
     let color_order = if cfg!(target_os = "android") {
         ColorFieldOrder::Rgba

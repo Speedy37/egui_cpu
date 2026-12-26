@@ -21,8 +21,6 @@ pixel_surface = { path = "../pixel_surface", version = "0.0.1", optional = true 
 egui-winit = { version = "0.38", default-features = false, optional = true}
 fearless_simd = { version = "1.1.0", default-features = false, features = ["libm"] }
 zerocopy = "0.8.63"
-# An experiment, see `SoftwareRenderCaching::VelloCpu`
-vello_cpu = { version = "0.5", default-features = false, features = ["std", "u8_pipeline"], optional = true }
 
 # Optional dependencies for automated testing:
 # "snapshot" for TestRenderer::render
@@ -76,11 +74,6 @@ rayon = ["dep:rayon"]
 raster_stats = ["std"]
 test_render = ["dep:image", "dep:egui_kittest"]
 winit = ["dep:winit", "dep:pixel_surface", "egui-winit"]
-
-## Experimental: rasterize with [`vello_cpu`](https://docs.rs/vello_cpu), `SoftwareRenderCaching::VelloCpu`.
-vello_cpu = ["std", "dep:vello_cpu"]
-## With the threads of vello: as many as the cores, up to 8.
-vello_cpu_mt = ["vello_cpu", "vello_cpu/multithreading"]
 
 ## Expose the kernels of `color/research.rs` (the `unorm_mult` and blend variants of the `color` docs) for
 ## `benches/research.rs`.
