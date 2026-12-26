@@ -891,43 +891,6 @@ fn as_usize(v: u32) -> usize {
     v as usize
 }
 
-#[allow(dead_code)]
-fn draw_rect_border_f32(
-    buffer_ref: &mut BufferMutRef,
-    rect: egui::Rect,
-    border_size: f32,
-    color: [u8; 4],
-) {
-    // Convert float to integer pixel coordinates
-    let x0 = rect.min.x.floor().max(0.0) as u32;
-    let y0 = rect.min.y.floor().max(0.0) as u32;
-    let x1 = (rect.max.x.ceil() as u32).min(buffer_ref.width);
-    let y1 = (rect.max.y.ceil() as u32).min(buffer_ref.height);
-    let border = border_size.ceil().max(0.0) as u32;
-
-    // Helper closure: set pixel if inside buffer
-    let mut set_pixel = |px: u32, py: u32| {
-        let idx = as_usize(py * buffer_ref.stride + px);
-        buffer_ref.data[idx] = color;
-    };
-
-    // Top & bottom borders
-    for dy in 0..border {
-        for px in x0..x1 {
-            set_pixel(px, y0 + dy); // top
-            set_pixel(px, y1.saturating_sub(1) - dy); // bottom
-        }
-    }
-
-    // Left & right borders
-    for py in border..(y1.saturating_sub(y0).saturating_sub(border)) {
-        for dx in 0..border {
-            set_pixel(x0 + dx, y0 + py); // left
-            set_pixel(x1.saturating_sub(1) - dx, y0 + py); // right
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
