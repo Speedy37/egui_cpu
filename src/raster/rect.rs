@@ -9,6 +9,7 @@ use crate::{
         egui_blend_u8_slice_tinted_simd, unorm_mult4x4_simd,
     },
     egui_texture::EguiTexture,
+    math::i64vec2::I64Vec2,
     render::DrawInfo,
 };
 
@@ -39,10 +40,15 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
     let clip_bounds = &draw.clip_bounds;
     let tri_min = draw.tri_min;
     let tri_max = draw.tri_max;
-    let min_x = ((tri_min.x + 0.5) as i64).max(clip_bounds[0].x);
-    let min_y = ((tri_min.y + 0.5) as i64).max(clip_bounds[0].y);
-    let max_x = ((tri_max.x + 0.5) as i64).min(clip_bounds[1].x);
-    let max_y = ((tri_max.y + 0.5) as i64).min(clip_bounds[1].y);
+    // The pixel centers in [min, max), the corners snapped to subpixels: as the triangles sample them
+    const SUBPIX_BITS: u32 = 8;
+    const SUBPIX: i64 = 1 << SUBPIX_BITS;
+    let first_center = |v: Vec2| {
+        (I64Vec2::from_vec2(v * SUBPIX as f32) - SUBPIX / 2 + (SUBPIX - 1)) >> SUBPIX_BITS
+    };
+    let min = first_center(tri_min).max(clip_bounds[0]);
+    let max = first_center(tri_max).min(clip_bounds[1]);
+    let (min_x, min_y, max_x, max_y) = (min.x, min.y, max.x, max.y);
 
     let sizex = max_x - min_x;
     let sizey = max_y - min_y;
@@ -82,8 +88,8 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
         );
 
         let uv_step = (max_uv - min_uv) / (tri_max - tri_min);
-        min_uv += uv_step * (vec2(min_x as f32, min_y as f32) - tri_min).max(Vec2::ZERO); // Offset to account for clip
-        min_uv += uv_step * 0.5; // Raster at pixel centers
+        // At the center of the first pixel, after the clip
+        min_uv += uv_step * (vec2(min_x as f32 + 0.5, min_y as f32 + 0.5) - tri_min);
 
         let ts_min = min_uv * texture.fsize;
         let ts_max = max_uv * texture.fsize;
@@ -91,7 +97,8 @@ fn draw_rect_impl<const vert_col_vary: bool, const vert_uvs_vary: bool, const al
         let use_nearest_sampling = {
             let ss_step = uv_step * texture.fsize;
             let dist_from_px_center = (ts_min - ts_min.floor() - vec2(0.5, 0.5)).abs();
-            let steps_off_from_1px = (ss_step - Vec2::ONE).abs();
+            // Over the whole rect: a small error per pixel adds up to a shift of the last ones
+            let steps_off_from_1px = (ss_step - Vec2::ONE).abs() * vec2(sizex as f32, sizey as f32);
             let eps = 0.01;
             let steps_are_1px = steps_off_from_1px.x < eps && steps_off_from_1px.y < eps;
             let start_on_texture_px_center =

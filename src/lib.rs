@@ -2396,6 +2396,89 @@ mod tests {
         }
     }
 
+    /// The top-left rule of GPUs: a pixel whose center is on the left or top edge of a triangle is drawn, not one on
+    /// its right or bottom edge.
+    #[test]
+    fn pixel_centers_on_the_edges_follow_the_top_left_rule() {
+        use egui::{Color32, Mesh, pos2};
+        const SIZE: u32 = 16;
+        let canvas = square(0.0, 0.0, SIZE as f32);
+        let rect = egui::Rect::from_min_max(pos2(2.5, 3.5), pos2(9.5, 7.5));
+        let color = Color32::from_rgba_premultiplied(100, 50, 20, 128);
+
+        let mut quad = Mesh::default();
+        quad.add_colored_rect(rect, color);
+        // The rects are only looked for before other triangles
+        let mut quad_and_more = quad.clone();
+        quad_and_more.add_colored_rect(square(12.0, 12.0, 2.0), Color32::TRANSPARENT);
+        // The colors vary: an egui fade
+        let mut gradient = quad.clone();
+        gradient.vertices[0].color = Color32::from_rgba_premultiplied(90, 40, 10, 120);
+        // 3 triangles or more around a vertex
+        let mut fan = Mesh::default();
+        for pos in [
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_center(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ] {
+            fan.colored_vertex(pos, color);
+        }
+        for i in 1..4 {
+            fan.add_triangle(0, i, i + 1);
+        }
+
+        for (name, mesh) in [
+            ("quad", quad),
+            ("quad and more", quad_and_more),
+            ("gradient", gradient),
+            ("fan", fan),
+        ] {
+            for raster_opt in [false, true] {
+                for to_rects in [false, true] {
+                    let mut pixels = vec![[0; 4]; as_usize(SIZE * SIZE)];
+                    EguiSoftwareRender::new(ColorFieldOrder::Rgba)
+                        .with_caching(SoftwareRenderCaching::Direct)
+                        .with_allow_raster_opt(raster_opt)
+                        .with_convert_tris_to_rects(to_rects)
+                        .render(
+                            &mut BufferMutRef::new(&mut pixels, SIZE, SIZE),
+                            BufferState::Buffer1Zeroed,
+                            &egui::Context::default(),
+                            vec![clipped(canvas, mesh.clone().into())],
+                            &mut white_font_atlas(),
+                            1.0,
+                        );
+                    for y in 0..SIZE {
+                        for x in 0..SIZE {
+                            let drawn = pixels[as_usize(x + y * SIZE)] != [0; 4];
+                            let inside = (2..9).contains(&x) && (3..7).contains(&y);
+                            assert_eq!(
+                                drawn, inside,
+                                "{name}, raster_opt {raster_opt}, to_rects {to_rects}: {x}, {y}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// One white texel, for the meshes without a texture
+    fn white_font_atlas() -> egui::TexturesDelta {
+        let mut textures = egui::TexturesDelta::default();
+        textures
+            .set
+            .entry(egui::TextureId::default())
+            .or_default()
+            .push(egui::epaint::ImageDelta::full(
+                egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            ));
+        textures
+    }
+
     #[test]
     fn ages_up_to_1() {
         let mut ages = BufferStates::new();

@@ -36,10 +36,12 @@ pub fn raster_tri<const SUBPIX_BITS: i32>(
     }
 }
 
+/// The edges of a triangle (positive `orient2d`, y down) whose pixel centers are inside it, as GPUs draw them: the
+/// left ones go up, the top one goes right.
 #[inline(always)]
 pub fn is_top_left(a: &I64Vec2, b: &I64Vec2) -> bool {
     let dy = b.y - a.y;
-    (dy > 0) || (dy == 0 && (b.x - a.x) < 0)
+    (dy < 0) || (dy == 0 && (b.x - a.x) > 0)
 }
 
 pub struct SingleStepper {
