@@ -155,8 +155,10 @@ pub enum SoftwareRenderCaching {
     VelloCpu,
 }
 
+pub(crate) type Textures = HashMap<egui::TextureId, EguiTexture>;
+
 struct EguiSoftwareRenderInner {
-    textures: HashMap<egui::TextureId, EguiTexture>,
+    textures: Textures,
     /// The last [`EguiTexture::version`] given
     last_texture_version: u64,
     output_field_order: ColorFieldOrder,
@@ -388,6 +390,13 @@ impl EguiSoftwareRender {
         }
         self.inner.caching = caching;
         self.clear_cache();
+        #[cfg(feature = "vello_cpu")]
+        {
+            self.vello = None;
+            for texture in self.inner.textures.values_mut() {
+                texture.pixmap = Default::default();
+            }
+        }
     }
 
     /// Clear cache and reclaim memory
@@ -581,8 +590,7 @@ impl EguiSoftwareRender {
         if self.inner.caching == SoftwareRenderCaching::VelloCpu {
             let order = self.inner.output_field_order;
             self.vello
-                .get_or_insert_with(|| vello::VelloRender::new(order))
-                .set_textures(textures_delta);
+                .get_or_insert_with(|| vello::VelloRender::new(order));
             self.vello_frame = Some((ctx.clone(), shapes));
             let damage = self.prepare_impl(
                 width,
@@ -645,7 +653,7 @@ impl EguiSoftwareRender {
         }
         // A frame prepared but not drawn, having no damage.
         if let Some(prepared) = self.prepared.take() {
-            self.free_textures(&prepared.freed_textures);
+            self.inner.free_textures(&prepared.freed_textures);
         }
         assert!(width > 0);
         assert!(height > 0);
@@ -658,17 +666,10 @@ impl EguiSoftwareRender {
             max_y: height,
         };
         // TODO: need to deal with user textures. Either make the fields of EguiUserTextures pub or need to come up with a replacement.
-        #[cfg(feature = "vello_cpu")]
-        let vello = self.inner.caching == SoftwareRenderCaching::VelloCpu;
-        #[cfg(not(feature = "vello_cpu"))]
-        let vello = false;
-        // vello keeps its own textures.
-        if !vello {
-            self.inner.set_textures(textures_delta);
-        }
+        self.inner.set_textures(textures_delta);
 
         let damage = match self.inner.caching {
-            // Its textures are set by `prepare`, it draws everything.
+            // Its shapes are kept by `prepare`, it draws everything.
             #[cfg(feature = "vello_cpu")]
             SoftwareRenderCaching::VelloCpu => canvas,
             SoftwareRenderCaching::Direct => {
@@ -709,6 +710,7 @@ impl EguiSoftwareRender {
                     self.vello.as_mut().expect("prepared").draw(
                         buffer_ref,
                         &ctx,
+                        &self.inner.textures,
                         shapes,
                         prepared.pixels_per_point,
                     );
@@ -732,29 +734,14 @@ impl EguiSoftwareRender {
             }
         }
         self.direct_jobs.clear();
-        self.free_textures(&prepared.freed_textures);
+        self.inner.free_textures(&prepared.freed_textures);
     }
 
     /// Set and free textures outside of a frame, as [`egui_kittest`] gives them.
     #[cfg(feature = "test_render")]
     pub(crate) fn apply_textures(&mut self, delta: &egui::TexturesDelta) {
         self.inner.set_textures(delta);
-        #[cfg(feature = "vello_cpu")]
-        {
-            let order = self.inner.output_field_order;
-            self.vello
-                .get_or_insert_with(|| vello::VelloRender::new(order))
-                .set_textures(delta);
-        }
-        self.free_textures(&delta.free.iter().copied().collect::<Vec<_>>());
-    }
-
-    fn free_textures(&mut self, freed: &[egui::TextureId]) {
-        self.inner.free_textures(freed);
-        #[cfg(feature = "vello_cpu")]
-        if let Some(vello) = &mut self.vello {
-            vello.free_textures(freed);
-        }
+        self.inner.free_textures(&delta.free);
     }
 }
 
@@ -1003,6 +990,10 @@ impl EguiSoftwareRenderInner {
                                     }
                                 };
                             }
+                        }
+                        #[cfg(feature = "vello_cpu")]
+                        {
+                            texture.pixmap = Default::default();
                         }
                     }
                 } else {

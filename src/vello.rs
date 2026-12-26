@@ -8,50 +8,40 @@
 //! vello renders premultiplied RGBA only: for a BGRA target, the red and blue of every color and texture are swapped,
 //! which the per channel blending carries to the output.
 //!
-//! Kept as a reference point. Measured with vello_cpu 0.3.0, a frame of `examples/bench_render.rs` from scratch:
+//! Kept as a reference point. Measured with vello_cpu 0.5.0, a frame of `examples/bench_render.rs` from scratch:
 //!
 //! | | 1920x1080 | 3840x2160 at 1.75 |
 //! |---|---|---|
-//! | `Direct`, one thread | 1.4 ms | 4.8 ms |
-//! | vello, one thread | 12.2 ms | 35 ms |
-//! | vello, 8 threads (`vello_cpu_mt`) | 6.2 ms | 10.6 ms |
+//! | `Direct`, one thread | 1.4 ms | 3.7 ms |
+//! | vello, one thread | 12.2 ms | 27 ms |
+//! | vello, 8 threads (`vello_cpu_mt`) | 6.3 ms | 8.7 ms |
 //!
-//! About 4000 paths per frame, mostly glyphs: encoding them takes 3.2 ms at 1080p, rasterizing them 5 ms, 13 ms
-//! while the windows fade in. Against the GPU, 0.13 to 0.2% of the pixels of the demo differ at 1 px per point
+//! About 4000 paths per frame, mostly glyphs, while the windows fade in: once they did, one thread takes 9 and
+//! 15 ms. Against the GPU, 0.13 to 0.2% of the pixels of the demo differ at 1 px per point
 //! (`compare_vello_cpu_with_gpu`): anti-aliased edges, and the edges of the shadows, a Gaussian blur in vello.
 
 use alloc::{sync::Arc, vec::Vec};
 
-use ahash::HashMap;
 use egui::{
-    Color32, Mesh, Pos2, Rect, Shape, TextureId, TextureOptions, TextureWrapMode,
+    Color32, Mesh, Pos2, Rect, Shape, TextureId, TextureWrapMode,
     emath::{GuiRounding as _, TSTransform},
     epaint::{ClippedShape, ColorMode, PathStroke, RectShape, StrokeKind, Tessellator, TextShape},
 };
 use vello_cpu::{
-    Image, ImageId, ImageSource, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings,
-    RenderContext, RenderMode, Resources, Tint, TintMode,
+    Image, ImageSource, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings, RenderContext,
+    RenderMode, Resources, Tint, TintMode,
     kurbo::{self, Affine, BezPath, Cap, Join, Shape as _},
     peniko::{self, BlendMode, Compose, Extend, ImageQuality, ImageSampler, Mix},
 };
 
-use crate::{BufferMutRef, ColorFieldOrder};
+use crate::{BufferMutRef, ColorFieldOrder, Textures, egui_texture::EguiTexture};
 
 /// The flatness of the curves, in pixels.
 const TOLERANCE: f64 = 0.1;
 
-struct Texture {
-    image: ImageId,
-    /// Premultiplied, in the order of the target: kept for the partial updates.
-    pixels: Vec<u8>,
-    size: [usize; 2],
-    options: TextureOptions,
-}
-
 pub(crate) struct VelloRender {
     context: Option<RenderContext>,
     resources: Resources,
-    textures: HashMap<TextureId, Texture>,
     bgra: bool,
 }
 
@@ -60,71 +50,7 @@ impl VelloRender {
         Self {
             context: None,
             resources: Resources::new(),
-            textures: HashMap::default(),
             bgra: matches!(order, ColorFieldOrder::Bgra),
-        }
-    }
-
-    /// The color in the order of the target, unpremultiplied as vello takes it.
-    fn color(&self, color: Color32) -> peniko::Color {
-        let [r, g, b, a] = color.to_srgba_unmultiplied();
-        if self.bgra {
-            peniko::Color::from_rgba8(b, g, r, a)
-        } else {
-            peniko::Color::from_rgba8(r, g, b, a)
-        }
-    }
-
-    pub fn set_textures(&mut self, delta: &egui::TexturesDelta) {
-        for (id, deltas) in &delta.set {
-            for delta in deltas {
-                let egui::ImageData::Color(image) = &delta.image;
-                let size = image.resolution();
-                let mut bytes: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
-                if self.bgra {
-                    bytes
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .for_each(|p| p.swap(0, 2));
-                }
-                match (delta.pos, self.textures.get_mut(id)) {
-                    (Some(pos), Some(texture)) => {
-                        for y in 0..size[1] {
-                            let src = &bytes[y * size[0] * 4..][..size[0] * 4];
-                            let start = ((pos[1] + y) * texture.size[0] + pos[0]) * 4;
-                            texture.pixels[start..start + size[0] * 4].copy_from_slice(src);
-                        }
-                        self.resources.destroy_image(texture.image);
-                        texture.image =
-                            register(&mut self.resources, &texture.pixels, texture.size);
-                        texture.options = delta.options;
-                    }
-                    _ => {
-                        if let Some(old) = self.textures.remove(id) {
-                            self.resources.destroy_image(old.image);
-                        }
-                        let image = register(&mut self.resources, &bytes, size);
-                        self.textures.insert(
-                            *id,
-                            Texture {
-                                image,
-                                pixels: bytes,
-                                size,
-                                options: delta.options,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    pub fn free_textures<'a>(&mut self, freed: impl IntoIterator<Item = &'a TextureId>) {
-        for id in freed {
-            if let Some(texture) = self.textures.remove(id) {
-                self.resources.destroy_image(texture.image);
-            }
         }
     }
 
@@ -133,6 +59,7 @@ impl VelloRender {
         &mut self,
         buffer: &mut BufferMutRef<'_>,
         ctx: &egui::Context,
+        textures: &Textures,
         shapes: Vec<ClippedShape>,
         pixels_per_point: f32,
     ) {
@@ -150,7 +77,8 @@ impl VelloRender {
         options.feathering = false;
         let font_tex_size = ctx.fonts(|fonts| fonts.font_image_resolution());
         let mut frame = Frame {
-            render: self,
+            textures,
+            bgra: self.bgra,
             context: &mut context,
             tessellator: Tessellator::new(pixels_per_point, options, font_tex_size, Vec::new()),
             options,
@@ -210,15 +138,17 @@ impl VelloRender {
     }
 }
 
-/// An image of premultiplied pixels.
-fn register(resources: &mut Resources, pixels: &[u8], [width, height]: [usize; 2]) -> ImageId {
-    let pixmap = Pixmap::from_parts(
-        pixels.to_vec(),
-        width as u16,
-        height as u16,
-        PixelMetadata::new(peniko::ImageAlphaType::AlphaPremultiplied, true),
-    );
-    resources.register_image(Arc::new(pixmap))
+/// The pixels as vello takes them, premultiplied in the order of the target as they already are.
+fn pixmap(texture: &EguiTexture) -> Arc<Pixmap> {
+    let pixmap = texture.pixmap.get_or_init(|| {
+        Arc::new(Pixmap::from_parts(
+            texture.data.as_flattened().to_vec(),
+            texture.width as u16,
+            texture.height as u16,
+            PixelMetadata::new(peniko::ImageAlphaType::AlphaPremultiplied, true),
+        ))
+    });
+    Arc::clone(pixmap)
 }
 
 fn affine(transform: TSTransform) -> Affine {
@@ -267,7 +197,8 @@ fn stroke_style(width: f32, join: Join, cap: Cap) -> kurbo::Stroke {
 
 /// A frame being encoded.
 struct Frame<'a> {
-    render: &'a mut VelloRender,
+    textures: &'a Textures,
+    bgra: bool,
     context: &'a mut RenderContext,
     tessellator: Tessellator,
     options: egui::epaint::TessellationOptions,
@@ -279,17 +210,27 @@ struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    /// The color in the order of the target, unpremultiplied as vello takes it.
+    fn color(&self, color: Color32) -> peniko::Color {
+        let [r, g, b, a] = color.to_srgba_unmultiplied();
+        if self.bgra {
+            peniko::Color::from_rgba8(b, g, r, a)
+        } else {
+            peniko::Color::from_rgba8(r, g, b, a)
+        }
+    }
+
     /// Paint with `color`: an additive one (premultiplied, of alpha 0) is added to the target, as egui's blending
     /// does, which vello's colors of straight alpha can't say.
     fn paint(&mut self, color: Color32) {
         if color.a() == 0 {
             let [r, g, b, _] = color.to_array();
-            let color = self.render.color(Color32::from_rgb(r, g, b));
+            let color = self.color(Color32::from_rgb(r, g, b));
             self.context.set_paint(color);
             self.context
                 .set_blend_mode(BlendMode::new(Mix::Normal, Compose::Plus));
         } else {
-            self.context.set_paint(self.render.color(color));
+            self.context.set_paint(self.color(color));
             self.context.set_blend_mode(BlendMode::default());
         }
     }
@@ -444,7 +385,6 @@ impl Frame<'_> {
                 &self::rect(rect),
                 f32::from(corner_radius.nw),
                 blur_width / 12.0_f32.sqrt(),
-                false,
             );
         } else if let Some(brush) = brush
             .as_ref()
@@ -506,15 +446,11 @@ impl Frame<'_> {
         if color.a() == 0 {
             return;
         }
-        let Some((size, id, options)) = self
-            .render
-            .textures
-            .get(&texture)
-            .map(|t| (t.size, t.image, t.options))
-        else {
+        let Some(source) = self.textures.get(&texture) else {
             return;
         };
-        let size = egui::vec2(size[0] as f32, size[1] as f32);
+        let size = source.fsize;
+        let options = source.options;
         let [t0, t1, t2] = uvs.map(|uv| uv.to_vec2() * size);
         let [p0, p1, p2] = positions;
         // The texels to positions: [dp1 dp2] = A [dt1 dt2].
@@ -556,10 +492,7 @@ impl Frame<'_> {
             TextureWrapMode::MirroredRepeat => Extend::Reflect,
         };
         let image = Image {
-            image: ImageSource::OpaqueId {
-                id,
-                may_have_transparency: true,
-            },
+            image: ImageSource::Pixmap(pixmap(source)),
             sampler: ImageSampler {
                 x_extend: extend,
                 y_extend: extend,
@@ -573,7 +506,7 @@ impl Frame<'_> {
         self.context.set_paint_transform(paint_transform);
         if color != Color32::WHITE {
             self.context.set_tint(Some(Tint {
-                color: self.render.color(color),
+                color: self.color(color),
                 mode: TintMode::Multiply,
             }));
         }
@@ -584,14 +517,12 @@ impl Frame<'_> {
 
     /// Fill with the color of a texel, tinted.
     fn solid_uv(&mut self, texture: TextureId, color: Color32, uv: Pos2, geometry: &BezPath) {
-        let Some(texture) = self.render.textures.get(&texture) else {
+        let Some(texture) = self.textures.get(&texture) else {
             return;
         };
-        let x = ((uv.x * texture.size[0] as f32) as usize).min(texture.size[0] - 1);
-        let y = ((uv.y * texture.size[1] as f32) as usize).min(texture.size[1] - 1);
-        let p = &texture.pixels[(y * texture.size[0] + x) * 4..][..4];
+        let p = texture.sample_nearest(uv.to_vec2());
         // Back in RGBA, as `color` takes it.
-        let texel = if self.render.bgra {
+        let texel = if self.bgra {
             Color32::from_rgba_premultiplied(p[2], p[1], p[0], p[3])
         } else {
             Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3])

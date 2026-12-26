@@ -375,3 +375,59 @@ fn tiles_match_full_redraws() {
 fn direct_matches_full_redraws() {
     fuzz_all(SoftwareRenderCaching::Direct);
 }
+
+/// The mode changed while running: each one has the textures set, and updated, while the others were used.
+#[test]
+fn switching_modes_keeps_the_textures() {
+    const MODES: &[SoftwareRenderCaching] = &[
+        SoftwareRenderCaching::Tiles,
+        #[cfg(feature = "vello_cpu")]
+        SoftwareRenderCaching::VelloCpu,
+        SoftwareRenderCaching::Direct,
+    ];
+    const SIZE: [u32; 2] = [200, 60];
+
+    let ctx = Context::default();
+    let renderer = |mode| EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(mode);
+    let mut switched = renderer(MODES[0]);
+    let mut fixed: Vec<_> = MODES.iter().map(|&mode| renderer(mode)).collect();
+    let draw = |renderer: &mut EguiSoftwareRender, output: &egui::FullOutput| {
+        let mut pixels = vec![[0; 4]; (SIZE[0] * SIZE[1]) as usize];
+        renderer.render(
+            &mut BufferMutRef::new(&mut pixels, SIZE[0], SIZE[1]),
+            BufferState::Buffer1Zeroed,
+            &ctx,
+            output.shapes.clone(),
+            &mut output.textures_delta.clone(),
+            1.0,
+        );
+        pixels
+    };
+
+    // New glyphs at every frame: the font atlas is updated.
+    for (frame, text) in ["abc", "defg", "hijk", "lmno", "pqrs", "tuvw", "xyz"]
+        .into_iter()
+        .enumerate()
+    {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 60.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.heading(text);
+        });
+        let mode = frame % MODES.len();
+        switched.set_caching(MODES[mode]);
+        let got = draw(&mut switched, &output);
+        assert!(got.iter().any(|p| *p != got[0]), "{text} is drawn");
+        for (i, renderer) in fixed.iter_mut().enumerate() {
+            let expected = draw(renderer, &output);
+            assert!(
+                i != mode || got == expected,
+                "frame {frame}: {:?} after another mode",
+                MODES[mode]
+            );
+        }
+        output.textures_delta.clear();
+    }
+}
