@@ -15,9 +15,7 @@ sw_render.render(
     buffer,
     BufferState::Unknown,
     &ctx,
-    out.shapes,
-    &mut out.textures_delta,
-    out.pixels_per_point,
+    &mut out,
 );
 ```
 

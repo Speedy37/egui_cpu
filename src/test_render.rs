@@ -73,15 +73,8 @@ impl TestRenderer for EguiSoftwareTestRender {
             *buffer = vec![[0; 4]; len];
         }
         let mut buffer_ref = BufferMutRef::new(buffer, width, height);
-        self.renderer.render(
-            &mut buffer_ref,
-            buffer_state,
-            ctx,
-            output.shapes.clone(),
-            // Already applied by handle_delta
-            &mut TexturesDelta::default(),
-            output.pixels_per_point,
-        );
+        self.renderer
+            .render(&mut buffer_ref, buffer_state, ctx, &mut to_draw(output));
 
         Ok(ImageBuffer::<image::Rgba<u8>, Vec<_>>::from_raw(
             width,
@@ -89,6 +82,15 @@ impl TestRenderer for EguiSoftwareTestRender {
             buffer.iter().flatten().cloned().collect::<Vec<_>>(),
         )
         .unwrap())
+    }
+}
+
+/// Without the textures, already applied by `handle_delta`.
+fn to_draw(output: &egui::FullOutput) -> egui::FullOutput {
+    egui::FullOutput {
+        shapes: output.shapes.clone(),
+        pixels_per_point: output.pixels_per_point,
+        ..Default::default()
     }
 }
 
@@ -111,15 +113,9 @@ impl EguiSoftwareTestRender {
             self.damages.clear();
         }
         self.counter += 1;
-        let damage = self.renderer.prepare(
-            width,
-            height,
-            ctx,
-            output.shapes.clone(),
-            // Already applied by handle_delta
-            &mut TexturesDelta::default(),
-            output.pixels_per_point,
-        );
+        let damage = self
+            .renderer
+            .prepare([width, height], ctx, &mut to_draw(output));
         // The frames since this buffer was last shown, before this one.
         let count = SWAP_CHAIN_BUFFERS - 1;
         let missed = if resized || self.damages.len() < count {

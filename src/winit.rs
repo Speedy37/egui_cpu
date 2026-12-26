@@ -732,19 +732,16 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                 });
 
                 //Makes the clipboard work.
-                self.egui_winit
-                    .handle_platform_output(self.window.deref(), full_output.platform_output);
+                self.egui_winit.handle_platform_output(
+                    self.window.deref(),
+                    core::mem::take(&mut full_output.platform_output),
+                );
 
                 let (width, height) = (width.get(), height.get());
                 // The damage of the frame, first: without any there is no need for a buffer.
-                let mut damage = self.renderer.prepare(
-                    width,
-                    height,
-                    &self.egui_context,
-                    full_output.shapes,
-                    &mut full_output.textures_delta,
-                    full_output.pixels_per_point,
-                );
+                let mut damage =
+                    self.renderer
+                        .prepare([width, height], &self.egui_context, &mut full_output);
 
                 if !screenshots.is_empty() {
                     // Even without any change there must be a buffer to read, with all its pixels.

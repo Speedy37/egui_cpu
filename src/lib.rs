@@ -17,9 +17,7 @@
 //!    &mut buffer_ref,
 //!    BufferState::Unknown,
 //!    &ctx,
-//!    out.shapes,
-//!    &mut out.textures_delta,
-//!    out.pixels_per_point,
+//!    &mut out,
 //!);
 //!```
 //!
@@ -276,36 +274,33 @@ impl EguiSoftwareRender {
     /// # Arguments
     /// * `buffer_ref` - Buffer to render into.
     /// * `buffer_state` - What `buffer_ref` contains.
-    /// * `ctx` - The context that painted `shapes`, for its tessellation options and font atlas.
-    /// * `shapes` - The shapes painted by egui, `FullOutput::shapes`.
-    /// * `textures_delta` - The change in egui textures since last frame. Cleared once applied, as egui requires
-    ///   before dropping it.
-    /// * `pixels_per_point` - The number of physical pixels for each logical point.
+    /// * `ctx` - The context that ran the frame, for its tessellation options and font atlas.
+    /// * `output` - What it returned. The `shapes` and `textures_delta` are taken, the rest is left as is.
     ///
     /// # Returns
     /// The smallest rect containing all updated pixels
     ///
     /// # Panics
     /// * `buffer_ref` width or height non positive
-    /// * `pixels_per_point` non positive
+    /// * `output.pixels_per_point` non positive
     pub fn render(
         &mut self,
         buffer_ref: &mut BufferMutRef,
         buffer_state: BufferState,
         ctx: &egui::Context,
-        shapes: Vec<egui::epaint::ClippedShape>,
-        textures_delta: &mut egui::TexturesDelta,
-        pixels_per_point: f32,
+        output: &mut egui::FullOutput,
     ) -> DirtyRect {
+        let pixels_per_point = output.pixels_per_point;
+        let shapes = core::mem::take(&mut output.shapes);
         let paint_jobs = self.inner.tessellate(ctx, shapes, pixels_per_point);
         let dirty_rect = self.render_impl(
             buffer_ref,
             buffer_state,
             paint_jobs,
-            textures_delta,
+            &output.textures_delta,
             pixels_per_point,
         );
-        textures_delta.clear();
+        output.textures_delta.clear();
         dirty_rect
     }
 
@@ -401,32 +396,31 @@ impl EguiSoftwareRender {
     /// [`EguiSoftwareRender::draw`] then draws the frame.
     ///
     /// # Arguments
-    /// * `width`, `height` - The size of the buffer that will be drawn.
+    /// * `size` - The width and height of the buffer that will be drawn.
     /// * see [`EguiSoftwareRender::render`] for the others.
     ///
     /// # Panics
-    /// * `width`, `height` or `pixels_per_point` non positive
+    /// * `size` or `output.pixels_per_point` non positive
     pub fn prepare(
         &mut self,
-        width: u32,
-        height: u32,
+        [width, height]: [u32; 2],
         ctx: &egui::Context,
-        shapes: Vec<egui::epaint::ClippedShape>,
-        textures_delta: &mut egui::TexturesDelta,
-        pixels_per_point: f32,
+        output: &mut egui::FullOutput,
     ) -> DirtyRect {
         // The last frame isn't in the buffers of the caller
         let redraw_all = self.canvas_size.take().is_some();
+        let pixels_per_point = output.pixels_per_point;
+        let shapes = core::mem::take(&mut output.shapes);
         let paint_jobs = self.inner.tessellate(ctx, shapes, pixels_per_point);
         let dirty_rect = self.prepare_impl(
             width,
             height,
             redraw_all,
             paint_jobs,
-            textures_delta,
+            &output.textures_delta,
             pixels_per_point,
         );
-        textures_delta.clear();
+        output.textures_delta.clear();
         dirty_rect
     }
 
@@ -973,9 +967,11 @@ mod tests {
                 &mut BufferMutRef::new(&mut pixels, width, height),
                 BufferState::LastFrame,
                 &egui::Context::default(),
-                shapes.into(),
-                &mut Default::default(),
-                1.0,
+                &mut egui::FullOutput {
+                    shapes: shapes.into(),
+                    pixels_per_point: 1.0,
+                    ..Default::default()
+                },
             );
             pixels
         }
@@ -1014,18 +1010,24 @@ mod tests {
                         &mut BufferMutRef::new(&mut pixels, SIZE, SIZE),
                         state,
                         &ctx,
-                        shapes.clone(),
-                        &mut textures.clone(),
-                        1.0,
+                        &mut egui::FullOutput {
+                            shapes: shapes.clone(),
+                            textures_delta: textures.clone(),
+                            pixels_per_point: 1.0,
+                            ..Default::default()
+                        },
                     );
                     let mut expected = vec![[0; 4]; as_usize(SIZE * SIZE)];
                     new().render(
                         &mut BufferMutRef::new(&mut expected, SIZE, SIZE),
                         BufferState::LastFrame,
                         &ctx,
-                        shapes.clone(),
-                        &mut all_textures.clone(),
-                        1.0,
+                        &mut egui::FullOutput {
+                            shapes: shapes.clone(),
+                            textures_delta: all_textures.clone(),
+                            pixels_per_point: 1.0,
+                            ..Default::default()
+                        },
                     );
                     let differ = pixels.iter().zip(&expected).filter(|(a, b)| a != b).count();
                     if differ != 0 {
@@ -1145,9 +1147,11 @@ mod tests {
                     &mut BufferMutRef::new(&mut pixels, width, height),
                     state,
                     &ctx,
-                    vec![clipped(canvas, shape)],
-                    &mut Default::default(),
-                    1.0,
+                    &mut egui::FullOutput {
+                        shapes: vec![clipped(canvas, shape)],
+                        pixels_per_point: 1.0,
+                        ..Default::default()
+                    },
                 );
                 pixels
             };
@@ -1185,12 +1189,13 @@ mod tests {
                         clipped(canvas, egui::Shape::rect_filled(rect, 0.0, color))
                     });
                 let damage = renderer.prepare(
-                    SIZE,
-                    SIZE,
+                    [SIZE, SIZE],
                     &ctx,
-                    shapes.into(),
-                    &mut Default::default(),
-                    1.0,
+                    &mut egui::FullOutput {
+                        shapes: shapes.into(),
+                        pixels_per_point: 1.0,
+                        ..Default::default()
+                    },
                 );
                 let missed = if i < 2 {
                     DirtyRect {
@@ -1264,9 +1269,12 @@ mod tests {
                             &mut BufferMutRef::new(&mut pixels, SIZE, SIZE),
                             BufferState::LastFrame,
                             &egui::Context::default(),
-                            vec![clipped(canvas, mesh.clone().into())],
-                            &mut white_font_atlas(),
-                            1.0,
+                            &mut egui::FullOutput {
+                                shapes: vec![clipped(canvas, mesh.clone().into())],
+                                textures_delta: white_font_atlas(),
+                                pixels_per_point: 1.0,
+                                ..Default::default()
+                            },
                         );
                     for y in 0..SIZE {
                         for x in 0..SIZE {
@@ -1332,9 +1340,11 @@ mod tests {
                     &mut BufferMutRef::new(&mut pixels, 128, 128),
                     BufferState::LastFrame,
                     &egui::Context::default(),
-                    vec![translucent(), other.clone(), translucent()],
-                    &mut Default::default(),
-                    1.0,
+                    &mut egui::FullOutput {
+                        shapes: vec![translucent(), other.clone(), translucent()],
+                        pixels_per_point: 1.0,
+                        ..Default::default()
+                    },
                 );
             assert_eq!(pixels[30 + 30 * 128], [150, 0, 0, 192], "{caching:?}");
         }

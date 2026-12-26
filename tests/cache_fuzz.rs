@@ -329,9 +329,12 @@ fn fuzz(caching: SoftwareRenderCaching, always_copy: bool, seed: u32) {
                 &mut BufferMutRef::new(&mut pixels, width, height),
                 BufferState::LastFrame,
                 &ctx,
-                shapes.clone(),
-                &mut delta.clone(),
-                pixels_per_point,
+                &mut egui::FullOutput {
+                    shapes: shapes.clone(),
+                    textures_delta: delta.clone(),
+                    pixels_per_point,
+                    ..Default::default()
+                },
             );
             pixels
         };
@@ -352,9 +355,12 @@ fn fuzz(caching: SoftwareRenderCaching, always_copy: bool, seed: u32) {
                 &mut BufferMutRef::new(pixels, width, height),
                 state,
                 &ctx,
-                shapes.clone(),
-                &mut delta,
-                pixels_per_point,
+                &mut egui::FullOutput {
+                    shapes: shapes.clone(),
+                    textures_delta: core::mem::take(&mut delta),
+                    pixels_per_point,
+                    ..Default::default()
+                },
             )
         };
         let mut new_pixels = zeroed();
@@ -367,12 +373,14 @@ fn fuzz(caching: SoftwareRenderCaching, always_copy: bool, seed: u32) {
             }
             Way::Again => render(&mut buffers[last].pixels, BufferState::LastFrame),
             Way::SwapChain(_) | Way::Skipped => renderer.prepare(
-                width,
-                height,
+                [width, height],
                 &ctx,
-                shapes.clone(),
-                &mut delta,
-                pixels_per_point,
+                &mut egui::FullOutput {
+                    shapes: shapes.clone(),
+                    textures_delta: core::mem::take(&mut delta),
+                    pixels_per_point,
+                    ..Default::default()
+                },
             ),
         };
         if let Way::Skipped = way {
@@ -450,9 +458,12 @@ fn switching_modes_keeps_the_textures() {
             &mut BufferMutRef::new(&mut pixels, SIZE[0], SIZE[1]),
             BufferState::Unknown,
             &ctx,
-            output.shapes.clone(),
-            &mut output.textures_delta.clone(),
-            1.0,
+            &mut egui::FullOutput {
+                shapes: output.shapes.clone(),
+                textures_delta: output.textures_delta.clone(),
+                pixels_per_point: 1.0,
+                ..Default::default()
+            },
         );
         pixels
     };

@@ -222,12 +222,9 @@ fn main() {
                     // First: without any damage there is no need for a buffer.
                     let start = Instant::now();
                     let damage = egui_software_render.prepare(
-                        width,
-                        height,
+                        [width, height],
                         &app.egui_ctx,
-                        full_output.shapes,
-                        &mut full_output.textures_delta,
-                        full_output.pixels_per_point,
+                        &mut full_output,
                     );
                     let mut draw_time = start.elapsed();
                     let changed = damage.width() as f32 * damage.height() as f32
