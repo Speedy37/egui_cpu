@@ -391,6 +391,11 @@ fn mesh_matches_full_redraws() {
 }
 
 #[test]
+fn tiles_match_full_redraws() {
+    fuzz_all(SoftwareRenderCaching::Tiles);
+}
+
+#[test]
 fn direct_matches_full_redraws() {
     fuzz_all(SoftwareRenderCaching::Direct);
 }

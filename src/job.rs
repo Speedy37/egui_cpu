@@ -3,7 +3,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 
-use crate::{ColorFieldOrder, color::swizzle_rgba_bgra};
+use crate::{ColorFieldOrder, color::swizzle_rgba_bgra, render::egui_orient2df};
 use egui::{
     Color32, Mesh, Pos2, Rect, Stroke, Vec2,
     emath::{GuiRounding as _, NumExt as _, TSTransform},
@@ -143,6 +143,31 @@ pub(crate) enum JobItem {
     Mesh(Mesh),
     Box(BoxShape),
     Text(TextItem),
+}
+
+impl JobItem {
+    /// For an item in pixels: its bounds, None without anything to draw. Turns the triangles of a mesh the same way,
+    /// to simplify their rasterization.
+    pub fn prepare(&mut self) -> Option<(Vec2, Vec2)> {
+        let bounds = match self {
+            Self::Mesh(mesh) => {
+                if mesh.is_empty() {
+                    return None;
+                }
+                // TODO perf: could store the area so it's not recomputed later.
+                for tri in mesh.indices.as_chunks_mut::<3>().0 {
+                    let [a, b, c] = tri.map(|i| mesh.vertices[i as usize].pos);
+                    if egui_orient2df(&a, &b, &c) < 0.0 {
+                        tri.swap(1, 2);
+                    }
+                }
+                mesh.calc_bounds()
+            }
+            Self::Box(shape) => shape.bounds(),
+            Self::Text(text) => text.bounds(),
+        };
+        Some((bounds.min.to_vec2(), bounds.max.to_vec2()))
+    }
 }
 
 /// Items drawn in order with the same clip rect.

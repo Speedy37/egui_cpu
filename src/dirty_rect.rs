@@ -22,6 +22,19 @@ impl DirtyRect {
         }
     }
 
+    /// The pixels touched by a shape of these bounds, the clip rect rounded as the rasterizers do. Negative ones
+    /// saturate to 0.
+    pub(crate) fn touched(min: egui::Vec2, max: egui::Vec2, clip_rect: &egui::Rect) -> Self {
+        let clip_min = clip_rect.min.to_vec2() + egui::Vec2::splat(0.5);
+        let clip_max = clip_rect.max.to_vec2() + egui::Vec2::splat(0.5);
+        Self {
+            min_x: min.x.floor().max(clip_min.x.floor()) as u32,
+            min_y: min.y.floor().max(clip_min.y.floor()) as u32,
+            max_x: max.x.ceil().min(clip_max.x.floor()) as u32,
+            max_y: max.y.ceil().min(clip_max.y.floor()) as u32,
+        }
+    }
+
     #[inline]
     pub const fn tiled<const TILE_SIZE: u32>(self) -> Self {
         Self {

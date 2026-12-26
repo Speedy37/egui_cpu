@@ -23,6 +23,14 @@ impl Hash64 {
         self.0 = (product as u64) ^ ((product >> 64) as u64);
     }
 
+    /// The hash of `v` after what gave the hash `state`
+    #[inline(always)]
+    pub fn resume(state: u64, v: u64) -> u64 {
+        let mut hasher = Self(state);
+        hasher.hash_u64(v);
+        hasher.finalize()
+    }
+
     #[inline(always)]
     pub fn finalize(&self) -> u64 {
         self.0

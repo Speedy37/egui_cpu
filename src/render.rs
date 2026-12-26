@@ -34,22 +34,48 @@ pub fn draw_paint_job<const SUBPIX_BITS: i32>(
     #[cfg(all(feature = "raster_stats", not(feature = "rayon")))] stats: &crate::stats::RenderStats,
 ) {
     for item in &job.items {
-        match item {
-            JobItem::Mesh(mesh) => draw_egui_mesh::<SUBPIX_BITS>(
-                level,
-                textures,
-                buffer,
-                clip_rect,
-                mesh,
-                vert_offset,
-                allow_raster_opt,
-                convert_tris_to_rects,
-                #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
-                stats,
-            ),
-            JobItem::Box(shape) => draw_rounded_box(level, buffer, clip_rect, shape, vert_offset),
-            JobItem::Text(text) => draw_text(level, textures, buffer, clip_rect, text, vert_offset),
-        }
+        draw_item::<SUBPIX_BITS>(
+            level,
+            textures,
+            buffer,
+            clip_rect,
+            item,
+            vert_offset,
+            allow_raster_opt,
+            convert_tris_to_rects,
+            #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
+            stats,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_item<const SUBPIX_BITS: i32>(
+    level: Level,
+    textures: &HashMap<egui::TextureId, EguiTexture>,
+    buffer: &mut BufferMutRef,
+    clip_rect: &egui::Rect,
+    item: &JobItem,
+    vert_offset: Vec2,
+    allow_raster_opt: bool,
+    convert_tris_to_rects: bool,
+    #[cfg(all(feature = "raster_stats", not(feature = "rayon")))] stats: &crate::stats::RenderStats,
+) {
+    match item {
+        JobItem::Mesh(mesh) => draw_egui_mesh::<SUBPIX_BITS>(
+            level,
+            textures,
+            buffer,
+            clip_rect,
+            mesh,
+            vert_offset,
+            allow_raster_opt,
+            convert_tris_to_rects,
+            #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
+            stats,
+        ),
+        JobItem::Box(shape) => draw_rounded_box(level, buffer, clip_rect, shape, vert_offset),
+        JobItem::Text(text) => draw_text(level, textures, buffer, clip_rect, text, vert_offset),
     }
 }
 

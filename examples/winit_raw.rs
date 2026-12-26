@@ -21,6 +21,7 @@ enum CachingArg {
     BlendTiled,
     MeshTiled,
     Mesh,
+    Tiles,
     Direct,
 }
 
@@ -59,6 +60,7 @@ fn main() {
         Some(CachingArg::BlendTiled) | None => SoftwareRenderCaching::BlendTiled,
         Some(CachingArg::MeshTiled) => SoftwareRenderCaching::MeshTiled,
         Some(CachingArg::Mesh) => SoftwareRenderCaching::Mesh,
+        Some(CachingArg::Tiles) => SoftwareRenderCaching::Tiles,
         Some(CachingArg::Direct) => SoftwareRenderCaching::Direct,
     };
     let color_order = if cfg!(target_os = "android") {

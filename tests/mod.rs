@@ -227,6 +227,7 @@ mod tests {
                 SoftwareRenderCaching::BlendTiled,
                 SoftwareRenderCaching::MeshTiled,
                 SoftwareRenderCaching::Mesh,
+                SoftwareRenderCaching::Tiles,
             ] {
                 let failed_px_count_thresold = if caching_mode == SoftwareRenderCaching::BlendTiled
                     && px_per_point == 1.0833334
