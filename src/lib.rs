@@ -729,12 +729,10 @@ impl EguiSoftwareRender {
                     buffer_state,
                     paint_jobs,
                     pixels_per_point,
-                    |_self, prim, _cropped_min, _cropped_max, clip_rect, px_mesh| {
-                        MeshCachedPrimitive {
-                            inner: prim,
-                            px_mesh,
-                            clip_rect,
-                        }
+                    |_self, prim, clip_rect, px_mesh| MeshCachedPrimitive {
+                        inner: prim,
+                        px_mesh,
+                        clip_rect,
                     },
                     EguiSoftwareRenderInner::update_dirty_rects,
                 )
@@ -897,7 +895,7 @@ impl EguiSoftwareRenderInner {
     ) -> DirtyRect
     where
         P: DerefMut<Target = CacheReuse> + Sync + Send,
-        F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, PaintJob) -> P + Sync + Send,
+        F: Fn(&Self, CacheReuse, egui::Rect, PaintJob) -> P + Sync + Send,
         U: Fn(&mut Self, BufferStateFlag, DirtyRect, &HashMap<u64, P>),
     {
         let buffer_state_flag = buffer_state.as_flag();
@@ -1071,12 +1069,11 @@ impl EguiSoftwareRenderInner {
     fn render_prim(
         &self,
         prim: CacheReuse,
-        cropped_min: Vec2,
-        cropped_max: Vec2,
         _clip_rect: egui::Rect,
         px_mesh: PaintJob,
     ) -> TiledCachedPrimitive {
         let (width, height) = (prim.rect.width(), prim.rect.height());
+        let offset = -vec2(prim.rect.min_x as f32, prim.rect.min_y as f32);
         let mut prim = TiledCachedPrimitive {
             inner: prim,
             buffer: vec![[0u8; 4]; as_usize(width * height)],
@@ -1091,12 +1088,9 @@ impl EguiSoftwareRenderInner {
             height_extent: height - 1,
         };
 
-        let offset = -vec2(cropped_min.x.floor(), cropped_min.y.floor());
-        // Translate the clip rect by the same offset as the mesh to keep sub-pixel alignment.
-        let clip_rect = egui::Rect {
-            min: (cropped_min + offset).to_pos2(),
-            max: (cropped_max + offset).to_pos2(),
-        };
+        // The buffer only has the pixels in the clip rect
+        let clip_rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width as f32, height as f32));
 
         let render_in_low_precision = width > 4096 || height > 4096;
         if render_in_low_precision {
@@ -1136,15 +1130,20 @@ impl EguiSoftwareRenderInner {
         let (clip_rect, mesh_min, mesh_max, px_mesh) =
             self.prim_prepare_px_mesh(pixels_per_point, paint_job)?;
 
-        let cropped_min = mesh_min.max(clip_rect.min.to_vec2());
-        let cropped_max = mesh_max.min(clip_rect.max.to_vec2());
+        // The pixels it can touch, the clip rect rounded as the rasterizers do. Negative ones saturate to 0.
+        let rect = DirtyRect {
+            min_x: (mesh_min.x.floor().max((clip_rect.min.x + 0.5).floor())) as u32,
+            min_y: (mesh_min.y.floor().max((clip_rect.min.y + 0.5).floor())) as u32,
+            max_x: (mesh_max.x.ceil().min((clip_rect.max.x + 0.5).floor())) as u32,
+            max_y: (mesh_max.y.ceil().min((clip_rect.max.y + 0.5).floor())) as u32,
+        };
 
         let hash = {
             let mut hasher = Hash64::new();
 
             // Where the clip rect cuts it
-            hasher.hash(cropped_min.x.to_bits(), cropped_min.y.to_bits());
-            hasher.hash(cropped_max.x.to_bits(), cropped_max.y.to_bits());
+            hasher.hash(rect.min_x, rect.min_y);
+            hasher.hash(rect.max_x, rect.max_y);
             // Each item starts with its kind and its length
             for item in &px_mesh.items {
                 match item {
@@ -1223,8 +1222,7 @@ impl EguiSoftwareRenderInner {
         Some(HashedPrimitive {
             hash,
             clip_rect,
-            cropped_min,
-            cropped_max,
+            rect,
             px_mesh,
         })
     }
@@ -1237,24 +1235,16 @@ impl EguiSoftwareRenderInner {
         f: F,
     ) -> CacheUpdate<P>
     where
-        F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, PaintJob) -> P + Sync + Send,
+        F: Fn(&Self, CacheReuse, egui::Rect, PaintJob) -> P + Sync + Send,
         P: DerefMut<Target = CacheReuse> + Sync + Send,
     {
         let HashedPrimitive {
             hash,
             clip_rect,
-            cropped_min,
-            cropped_max,
+            rect,
             px_mesh,
         } = hashed;
 
-        // Snap to whole pixels: start at floor(min) and end where the rasterizer clip rounds max to (+0.5).
-        let rect = DirtyRect {
-            min_x: cropped_min.x as u32,
-            min_y: cropped_min.y as u32,
-            max_x: (cropped_max.x + 0.5) as u32,
-            max_y: (cropped_max.y + 0.5) as u32,
-        };
         let width = rect.max_x.saturating_sub(rect.min_x);
         let height = rect.max_y.saturating_sub(rect.min_y);
 
@@ -1290,10 +1280,7 @@ impl EguiSoftwareRenderInner {
                 seen_this_or_last_frame: BufferFlags::new().marked(buffer_state_flag),
                 rendered_this_frame: BufferFlags::new().marked(buffer_state_flag),
             };
-            CacheUpdate::New(
-                hash,
-                f(self, prim, cropped_min, cropped_max, clip_rect, px_mesh),
-            )
+            CacheUpdate::New(hash, f(self, prim, clip_rect, px_mesh))
         }
     }
 
@@ -1361,7 +1348,7 @@ impl EguiSoftwareRenderInner {
         pixels_per_point: f32,
         f: F,
     ) where
-        F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, PaintJob) -> P + Sync + Send,
+        F: Fn(&Self, CacheReuse, egui::Rect, PaintJob) -> P + Sync + Send,
         P: DerefMut<Target = CacheReuse> + Sync + Send,
     {
         #[cfg(feature = "raster_stats")]
@@ -1874,9 +1861,8 @@ fn update_canvas_tile(
 struct HashedPrimitive {
     hash: u64,
     clip_rect: egui::Rect,
-    /// The bounds of what it draws in its clip rect
-    cropped_min: Vec2,
-    cropped_max: Vec2,
+    /// The pixels it can touch in its clip rect
+    rect: DirtyRect,
     px_mesh: PaintJob,
 }
 
