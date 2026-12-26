@@ -7,7 +7,7 @@ use crate::{
     color::egui_blend_u8_slice_one_src_simd,
     math::i64vec2::{I64Vec2, i64vec2},
     raster::{
-        bary::{SingleStep, is_top_left, orient2d},
+        bary::{SUBPIX, SUBPIX_BITS, SUBPIX_HALF, SingleStep, is_top_left, orient2d},
         span::EdgeSpan,
     },
 };
@@ -27,12 +27,7 @@ pub struct ConvexFan {
 
 impl ConvexFan {
     /// Looks for a fan of at least 3 triangles starting at `indices[i]`.
-    pub fn find<const SUBPIX_BITS: i32>(
-        vertices: &[Vertex],
-        indices: &[u32],
-        i: usize,
-        vert_offset: Vec2,
-    ) -> Option<Self> {
+    pub fn find(vertices: &[Vertex], indices: &[u32], i: usize, vert_offset: Vec2) -> Option<Self> {
         if i + 9 > indices.len() {
             return None;
         }
@@ -91,9 +86,8 @@ impl ConvexFan {
         }
 
         // Same snapping as SingleStepper::from_ss_tri_backface_cull
-        let fsubpix = (1i64 << SUBPIX_BITS) as f32;
         let sp = |v: u32| {
-            I64Vec2::from_vec2((vertices[v as usize].pos + vert_offset).to_vec2() * fsubpix)
+            I64Vec2::from_vec2((vertices[v as usize].pos + vert_offset).to_vec2() * SUBPIX as f32)
         };
 
         // Each triangle must be drawn by the triangle rasterizer (positive area in mesh order), and the polygon must be
@@ -132,7 +126,7 @@ impl ConvexFan {
 }
 
 /// Fills the fan with a constant color.
-pub fn draw_convex_fan<const SUBPIX_BITS: i32>(
+pub fn draw_convex_fan(
     simd: impl Simd,
     buffer: &mut BufferMutRef,
     clip_bounds: [I64Vec2; 2],
@@ -142,13 +136,11 @@ pub fn draw_convex_fan<const SUBPIX_BITS: i32>(
 ) {
     // Not inlined in its caller: without this, it is compiled without the target features of `simd`, and its
     // fearless_simd operations become function calls
-    simd.vectorize(|| {
-        draw_convex_fan_impl::<SUBPIX_BITS>(simd, buffer, clip_bounds, fan, color, alpha_blend)
-    })
+    simd.vectorize(|| draw_convex_fan_impl(simd, buffer, clip_bounds, fan, color, alpha_blend))
 }
 
 #[inline]
-fn draw_convex_fan_impl<const SUBPIX_BITS: i32>(
+fn draw_convex_fan_impl(
     simd: impl Simd,
     buffer: &mut BufferMutRef,
     clip_bounds: [I64Vec2; 2],
@@ -156,25 +148,22 @@ fn draw_convex_fan_impl<const SUBPIX_BITS: i32>(
     color: [u8; 4],
     alpha_blend: bool,
 ) {
-    let subpix_bits = SUBPIX_BITS as u32;
-    let subpix: i64 = 1 << subpix_bits;
-    let subpix_half: i64 = subpix >> 1;
     let poly = &fan.poly;
     let n = poly.len();
 
     // Same bounds as SingleStepper::from_ss_tri_backface_cull
     let sp_min = poly.iter().fold(poly[0], |m, p| m.min(*p));
     let sp_max = poly.iter().fold(poly[0], |m, p| m.max(*p));
-    let ss_min = ((sp_min - subpix_half) >> subpix_bits)
+    let ss_min = ((sp_min - SUBPIX_HALF) >> SUBPIX_BITS)
         .max(clip_bounds[0])
         .min(clip_bounds[1]);
-    let ss_max = ((sp_max + subpix_half) >> subpix_bits)
+    let ss_max = ((sp_max + SUBPIX_HALF) >> SUBPIX_BITS)
         .max(clip_bounds[0])
         .min(clip_bounds[1]);
     if ss_max.x - ss_min.x <= 0 || ss_max.y - ss_min.y <= 0 {
         return;
     }
-    let sp_min_p = ss_min * subpix + subpix_half;
+    let sp_min_p = ss_min * SUBPIX + SUBPIX_HALF;
 
     // Only the edges whose y extent includes a row's pixel centers can change which of them are inside: on a convex
     // polygon, a pixel center on the line of another edge would be on that edge too. So each row only needs the
@@ -182,8 +171,8 @@ fn draw_convex_fan_impl<const SUBPIX_BITS: i32>(
     let mut pending: Vec<(i64, i64, usize)> = (0..n)
         .filter_map(|j| {
             let (a, b) = (&poly[j], &poly[(j + 1) % n]);
-            let first_row = (a.y.min(b.y) - subpix_half + subpix - 1) >> subpix_bits;
-            let last_row = (a.y.max(b.y) - subpix_half) >> subpix_bits;
+            let first_row = (a.y.min(b.y) - SUBPIX_HALF + SUBPIX - 1) >> SUBPIX_BITS;
+            let last_row = (a.y.max(b.y) - SUBPIX_HALF) >> SUBPIX_BITS;
             let (first_row, last_row) = (first_row.max(ss_min.y), last_row.min(ss_max.y - 1));
             (first_row <= last_row).then_some((first_row, last_row, j))
         })
@@ -201,10 +190,10 @@ fn draw_convex_fan_impl<const SUBPIX_BITS: i32>(
             pending.pop();
             let (a, b) = (&poly[j], &poly[(j + 1) % n]);
             let bias = if is_top_left(a, b) { 0 } else { -1 };
-            let row_p = i64vec2(sp_min_p.x, ss_y * subpix + subpix_half);
+            let row_p = i64vec2(sp_min_p.x, ss_y * SUBPIX + SUBPIX_HALF);
             active.push((
                 last_row,
-                EdgeSpan::from_step(&SingleStep::new(a, b, &row_p, subpix), bias),
+                EdgeSpan::from_step(&SingleStep::new(a, b, &row_p), bias),
             ));
         }
 
@@ -254,12 +243,7 @@ mod tests {
         }
     }
 
-    fn render<const SUBPIX_BITS: i32>(
-        mesh: &Mesh,
-        clip: Rect,
-        offset: Vec2,
-        background: &[[u8; 4]],
-    ) -> Vec<[u8; 4]> {
+    fn render(mesh: &Mesh, clip: Rect, offset: Vec2, background: &[[u8; 4]]) -> Vec<[u8; 4]> {
         let (w, h) = (64, 48);
         let mut textures = HashMap::default();
         textures.insert(
@@ -274,7 +258,7 @@ mod tests {
         );
         let mut data = background.to_vec();
         let mut buffer = BufferMutRef::new(&mut data, w, h);
-        draw_egui_mesh::<SUBPIX_BITS>(
+        draw_egui_mesh(
             fearless_simd::Level::baseline(),
             &textures,
             &mut buffer,
@@ -290,7 +274,8 @@ mod tests {
     }
 
     /// Drawing a fan as a polygon gives exactly the same pixels as drawing its triangles one by one.
-    fn fans_match_triangles<const SUBPIX_BITS: i32>(min_fans_drawn: usize) {
+    #[test]
+    fn fans_match_triangles() {
         let mut rng = Rng(0x2545_F491);
         let mut fans_drawn = 0;
         for case in 0..4000 {
@@ -332,7 +317,7 @@ mod tests {
                 } else {
                     [a, b, pivot]
                 };
-                // Make triangles front facing like prim_prepare_px_mesh does, except in a few cases: back facing
+                // Make triangles front facing like JobItem::prepare does, except in a few cases: back facing
                 // triangles are culled by both paths.
                 let [p0, p1, p2] = tri.map(|v| mesh.vertices[v as usize].pos);
                 if crate::render::egui_orient2df(&p0, &p1, &p2) < 0.0 && case % 8 != 0 {
@@ -362,35 +347,24 @@ mod tests {
                 m.indices = tri.to_vec();
                 one_tri_meshes.push(m);
             }
-            let by_fan = render::<SUBPIX_BITS>(&mesh, clip, offset, &background);
-            let by_tris = one_tri_meshes.iter().fold(background.clone(), |bg, m| {
-                render::<SUBPIX_BITS>(m, clip, offset, &bg)
-            });
+            let by_fan = render(&mesh, clip, offset, &background);
+            let by_tris = one_tri_meshes
+                .iter()
+                .fold(background.clone(), |bg, m| render(m, clip, offset, &bg));
             assert!(
                 by_fan == by_tris,
                 "case {case}: {points:?} {:?}",
                 mesh.indices
             );
 
-            if ConvexFan::find::<SUBPIX_BITS>(&mesh.vertices, &mesh.indices, 0, offset).is_some() {
+            if ConvexFan::find(&mesh.vertices, &mesh.indices, 0, offset).is_some() {
                 fans_drawn += 1;
             }
         }
         assert!(
-            fans_drawn > min_fans_drawn,
+            fans_drawn > 1800,
             "only {fans_drawn} fans were drawn as polygons"
         );
-    }
-
-    #[test]
-    fn fans_match_triangles_subpix8() {
-        fans_match_triangles::<8>(1800);
-    }
-
-    #[test]
-    fn fans_match_triangles_subpix2() {
-        // Snapping to quarter pixels makes many polygons not strictly convex
-        fans_match_triangles::<2>(800);
     }
 
     #[test]
@@ -406,6 +380,6 @@ mod tests {
             mesh.colored_vertex(p, Color32::WHITE);
         }
         mesh.indices = vec![0, 1, 2, 0, 2, 3, 0, 3, 4];
-        assert!(ConvexFan::find::<8>(&mesh.vertices, &mesh.indices, 0, Vec2::ZERO).is_none());
+        assert!(ConvexFan::find(&mesh.vertices, &mesh.indices, 0, Vec2::ZERO).is_none());
     }
 }

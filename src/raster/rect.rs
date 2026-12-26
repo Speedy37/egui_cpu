@@ -9,6 +9,7 @@ use crate::{
     },
     egui_texture::EguiTexture,
     math::i64vec2::I64Vec2,
+    raster::bary::{SUBPIX, SUBPIX_BITS, SUBPIX_HALF},
     render::DrawInfo,
 };
 
@@ -42,10 +43,8 @@ fn draw_rect_impl<const VERT_COL_VARY: bool, const VERT_UVS_VARY: bool, const AL
     let tri_min = draw.tri_min;
     let tri_max = draw.tri_max;
     // The pixel centers in [min, max), the corners snapped to subpixels: as the triangles sample them
-    const SUBPIX_BITS: u32 = 8;
-    const SUBPIX: i64 = 1 << SUBPIX_BITS;
     let first_center = |v: Vec2| {
-        (I64Vec2::from_vec2(v * SUBPIX as f32) - SUBPIX / 2 + (SUBPIX - 1)) >> SUBPIX_BITS
+        (I64Vec2::from_vec2(v * SUBPIX as f32) - SUBPIX_HALF + (SUBPIX - 1)) >> SUBPIX_BITS
     };
     let min = first_center(tri_min).max(clip_bounds[0]);
     let max = first_center(tri_max).min(clip_bounds[1]);

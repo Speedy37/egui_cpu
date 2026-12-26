@@ -12,7 +12,7 @@ use crate::{
 };
 
 #[inline(always)]
-pub fn draw_tri<const SUBPIX_BITS: i32>(
+pub fn draw_tri(
     simd: impl Simd,
     buffer: &mut BufferMutRef,
     texture: &EguiTexture,
@@ -23,26 +23,21 @@ pub fn draw_tri<const SUBPIX_BITS: i32>(
 ) {
     macro_rules! draw {
         ($($bools:literal),*) => {
-            simd.vectorize(|| draw_tri_impl::<SUBPIX_BITS, $($bools),*>(simd, buffer, texture, draw))
+            simd.vectorize(|| draw_tri_impl::<$($bools),*>(simd, buffer, texture, draw))
         };
     }
     specialize!(draw, vert_col_vary, vert_uvs_vary, alpha_blend)
 }
 
 #[inline]
-fn draw_tri_impl<
-    const SUBPIX_BITS: i32,
-    const VERT_COL_VARY: bool,
-    const VERT_UVS_VARY: bool,
-    const ALPHA_BLEND: bool,
->(
+fn draw_tri_impl<const VERT_COL_VARY: bool, const VERT_UVS_VARY: bool, const ALPHA_BLEND: bool>(
     simd: impl Simd,
     buffer: &mut BufferMutRef,
     texture: &EguiTexture,
     draw: &DrawInfo,
 ) {
     let Some((ss_min, ss_max, sp_inv_area, stepper)) =
-        SingleStepper::from_ss_tri_backface_cull::<SUBPIX_BITS>(draw.clip_bounds, &draw.ss_tri)
+        SingleStepper::from_ss_tri_backface_cull(draw.clip_bounds, &draw.ss_tri)
     else {
         return;
     };

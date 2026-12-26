@@ -270,13 +270,7 @@ impl TileRender {
                 .clip_rect
                 .intersect(dirty.to_egui_rect())
                 .translate(offset);
-            let low_precision = command.rect.width() > 4096 || command.rect.height() > 4096;
-            let draw = if low_precision {
-                draw_item::<2>
-            } else {
-                draw_item::<8>
-            };
-            draw(
+            draw_item(
                 inner.simd_level,
                 &inner.textures,
                 buffer,

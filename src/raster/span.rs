@@ -116,7 +116,8 @@ impl SpanStepper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::i64vec2::i64vec2;
+    use crate::math::i64vec2::{I64Vec2, i64vec2};
+    use crate::raster::bary::{SUBPIX, SUBPIX_HALF};
     use egui::vec2;
 
     /// The span found by testing every pixel of the row, as raster_tri does.
@@ -132,7 +133,8 @@ mod tests {
         span
     }
 
-    fn check_against_brute_force<const SUBPIX_BITS: i32>() {
+    #[test]
+    fn span_stepper_matches_brute_force() {
         let mut seed = 0x9E37_79B9u32;
         let mut rand = |max: f32| {
             seed ^= seed << 13;
@@ -167,7 +169,7 @@ mod tests {
             }
             for tri in [tri, [tri[0], tri[2], tri[1]]] {
                 let Some((ss_min, ss_max, _, mut stepper)) =
-                    SingleStepper::from_ss_tri_backface_cull::<SUBPIX_BITS>(bounds, &tri)
+                    SingleStepper::from_ss_tri_backface_cull(bounds, &tri)
                 else {
                     continue;
                 };
@@ -189,13 +191,79 @@ mod tests {
         assert!(tested > 10_000);
     }
 
+    /// The edges of triangles up to the size [`crate::raster::bary::SUBPIX_BITS`] allows, against `i128`s.
     #[test]
-    fn span_stepper_matches_brute_force_subpix8() {
-        check_against_brute_force::<8>();
-    }
+    fn huge_triangles_are_exact() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut rand = |max: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as f32 / u32::MAX as f32) * max
+        };
 
-    #[test]
-    fn span_stepper_matches_brute_force_subpix2() {
-        check_against_brute_force::<2>();
+        let mut partly_covered = 0;
+        for i in 0..3000 {
+            let size = [5e3, 1e4, 1e5, 4e6][i % 4];
+            let mut vertex = || vec2(rand(2.0 * size) - size, rand(2.0 * size) - size);
+            let mut tri = [vertex(), vertex(), vertex()];
+            // An edge crosses the bounds, on a canvas far from the origin half of the time
+            let corner = if i % 8 < 4 {
+                0.0
+            } else {
+                (size / 2.0).min(3e4)
+            };
+            let bounds = [
+                i64vec2(corner as i64, corner as i64),
+                i64vec2(corner as i64 + 40, corner as i64 + 40),
+            ];
+            let center = vec2(corner + 20.0, corner + 20.0);
+            tri[1] = (center + (center - tri[0])).clamp(vec2(-size, -size), vec2(size, size));
+
+            for tri in [tri, [tri[0], tri[2], tri[1]]] {
+                let sp = tri.map(|v| {
+                    let v = I64Vec2::from_vec2(v * SUBPIX as f32);
+                    [v.x as i128, v.y as i128]
+                });
+                let weight = |a: [i128; 2], b: [i128; 2], p: [i128; 2]| {
+                    (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+                };
+                if weight(sp[0], sp[1], sp[2]) <= 0 {
+                    continue;
+                }
+                let is_inside = |x: i64, y: i64| {
+                    let p = [x, y].map(|v| (v * SUBPIX + SUBPIX_HALF) as i128);
+                    (0..3).all(|i| {
+                        let (a, b) = (sp[i], sp[(i + 1) % 3]);
+                        let is_top_left = b[1] < a[1] || (b[1] == a[1] && b[0] > a[0]);
+                        weight(a, b, p) >= if is_top_left { 0 } else { 1 }
+                    })
+                };
+
+                let mut covered = 0;
+                if let Some((ss_min, ss_max, _, stepper)) =
+                    SingleStepper::from_ss_tri_backface_cull(bounds, &tri)
+                {
+                    let mut span_stepper = SpanStepper::new(&stepper);
+                    for y in ss_min.y..ss_max.y {
+                        let span = span_stepper.row_span(ss_max.x - ss_min.x);
+                        let (start, end) = span.unwrap_or_default();
+                        for x in ss_min.x..ss_max.x {
+                            let drawn = (start..end).contains(&(x - ss_min.x));
+                            assert_eq!(drawn, is_inside(x, y), "tri {tri:?} pixel {x} {y}");
+                        }
+                        covered += end - start;
+                        span_stepper.row_step();
+                    }
+                }
+                let expected = (bounds[0].y..bounds[1].y)
+                    .flat_map(|y| (bounds[0].x..bounds[1].x).map(move |x| (x, y)))
+                    .filter(|&(x, y)| is_inside(x, y))
+                    .count();
+                assert_eq!(covered, expected as i64, "tri {tri:?}");
+                partly_covered += (covered > 0 && covered < 40 * 40) as usize;
+            }
+        }
+        assert!(partly_covered > 1000, "only {partly_covered}");
     }
 }

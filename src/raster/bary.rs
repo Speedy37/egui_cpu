@@ -8,18 +8,25 @@ use crate::math::i64vec2::{I64Vec2, i64vec2};
 // https://jtsorlinis.github.io/rendering-tutorial/
 // https://www.cs.cornell.edu/courses/cs4620/2011fa/lectures/16rasterizationWeb.pdf
 
+/// The vertices are snapped to 1 / 256 of a pixel, as GPUs do.
+///
+/// The products of the snapped coordinates fit in an `i64` up to 4 million pixels away from the origin.
+pub const SUBPIX_BITS: u32 = 8;
+pub const SUBPIX: i64 = 1 << SUBPIX_BITS;
+pub const SUBPIX_HALF: i64 = SUBPIX / 2;
+
 /// ss for screen space (unit is screen pixel)
 /// sp for subpixel space (unit fraction of screen pixel)
 /// Here for reference for raster without using span.
 #[allow(unused)]
-pub fn raster_tri<const SUBPIX_BITS: i32>(
+pub fn raster_tri(
     ss_bounds: [I64Vec2; 2],
     ss_tri: &[Vec2; 3],
     // ss_x, ss_y
     mut raster: impl FnMut(i64, i64),
 ) {
     let Some((ss_min, ss_max, _sp_inv_area, mut stepper)) =
-        SingleStepper::from_ss_tri_backface_cull::<SUBPIX_BITS>(ss_bounds, ss_tri)
+        SingleStepper::from_ss_tri_backface_cull(ss_bounds, ss_tri)
     else {
         return;
     };
@@ -55,20 +62,15 @@ pub struct SingleStepper {
 }
 
 impl SingleStepper {
-    /// For the given subpixel resolution, calculate the screen space bounds, subpixel inverse area, and subpixel Stepper.
+    /// Calculate the screen space bounds, subpixel inverse area, and subpixel Stepper.
     /// returns: ss_min, ss_max, sp_inv_area, stepper
-    pub fn from_ss_tri_backface_cull<const SUBPIX_BITS: i32>(
+    pub fn from_ss_tri_backface_cull(
         ss_bounds: [I64Vec2; 2],
         ss_tri: &[Vec2; 3],
     ) -> Option<(I64Vec2, I64Vec2, f32, SingleStepper)> {
-        let subpix_bits = SUBPIX_BITS as u32;
-        let subpix: i64 = 1 << subpix_bits;
-        let subpix_half: i64 = subpix >> 1;
-        let fsubpix = subpix as f32;
-
-        let sp0 = I64Vec2::from_vec2(ss_tri[0] * fsubpix);
-        let sp1 = I64Vec2::from_vec2(ss_tri[1] * fsubpix);
-        let sp2 = I64Vec2::from_vec2(ss_tri[2] * fsubpix);
+        let sp0 = I64Vec2::from_vec2(ss_tri[0] * SUBPIX as f32);
+        let sp1 = I64Vec2::from_vec2(ss_tri[1] * SUBPIX as f32);
+        let sp2 = I64Vec2::from_vec2(ss_tri[2] * SUBPIX as f32);
 
         let sp_area = orient2d(&sp0, &sp1, &sp2);
 
@@ -79,14 +81,14 @@ impl SingleStepper {
         let sp_min = sp0.min(sp1).min(sp2);
         let sp_max = sp0.max(sp1).max(sp2);
 
-        let ss_min = ((sp_min - subpix_half) >> subpix_bits)
+        let ss_min = ((sp_min - SUBPIX_HALF) >> SUBPIX_BITS)
             .max(ss_bounds[0])
             .min(ss_bounds[1]);
-        let ss_max = ((sp_max + subpix_half) >> subpix_bits)
+        let ss_max = ((sp_max + SUBPIX_HALF) >> SUBPIX_BITS)
             .max(ss_bounds[0])
             .min(ss_bounds[1]);
 
-        let sp_min_p = ss_min * subpix + subpix_half;
+        let sp_min_p = ss_min * SUBPIX + SUBPIX_HALF;
         let ss_size = ss_max - ss_min;
 
         if ss_size.x <= 0 || ss_size.y <= 0 {
@@ -95,23 +97,17 @@ impl SingleStepper {
 
         let sp_inv_area = 1.0 / (sp_area as f32);
 
-        let stepper = SingleStepper::new(&sp0, &sp1, &sp2, &sp_min_p, subpix);
+        let stepper = SingleStepper::new(&sp0, &sp1, &sp2, &sp_min_p);
 
         Some((ss_min, ss_max, sp_inv_area, stepper))
     }
 
-    pub fn new(
-        sp0: &I64Vec2,
-        sp1: &I64Vec2,
-        sp2: &I64Vec2,
-        sp_min_p: &I64Vec2,
-        subpix: i64,
-    ) -> Self {
+    pub fn new(sp0: &I64Vec2, sp1: &I64Vec2, sp2: &I64Vec2, sp_min_p: &I64Vec2) -> Self {
         SingleStepper {
             step: [
-                SingleStep::new(sp1, sp2, sp_min_p, subpix),
-                SingleStep::new(sp2, sp0, sp_min_p, subpix),
-                SingleStep::new(sp0, sp1, sp_min_p, subpix),
+                SingleStep::new(sp1, sp2, sp_min_p),
+                SingleStep::new(sp2, sp0, sp_min_p),
+                SingleStep::new(sp0, sp1, sp_min_p),
             ],
             sp_weight: [0; 3],
             bias: [
@@ -207,13 +203,13 @@ pub struct SingleStep {
 
 impl SingleStep {
     #[inline(always)]
-    pub fn new(sp0: &I64Vec2, sp1: &I64Vec2, sp_min_p: &I64Vec2, subpix: i64) -> Self {
+    pub fn new(sp0: &I64Vec2, sp1: &I64Vec2, sp_min_p: &I64Vec2) -> Self {
         let a = sp0.y - sp1.y;
         let b = sp1.x - sp0.x;
         let c = (sp0.x) * (sp1.y) - (sp0.y) * (sp1.x);
 
         Self {
-            step: i64vec2(a * subpix, b * subpix),
+            step: i64vec2(a * SUBPIX, b * SUBPIX),
             row: a * sp_min_p.x + b * sp_min_p.y + c,
         }
     }

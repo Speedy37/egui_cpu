@@ -603,47 +603,25 @@ impl RendererInner {
             direct_draw_buffer.data.fill(Default::default()); // CLEAR
         }
 
-        for paint_job in paint_jobs {
-            let (clip_rect, mesh_min, mesh_max, px_mesh) =
-                match self.prim_prepare_px_mesh(pixels_per_point, paint_job) {
-                    Some(x) => x,
-                    None => continue,
-                };
-
-            let mesh_size = mesh_max - mesh_min;
-            if mesh_size.x > 8192.0 || mesh_size.y > 8192.0 {
-                // TODO it occasionally tries to make giant buffers in the first couple frames initially for some reason.
-                continue;
+        for mut job in paint_jobs {
+            // Rasterizers round the clip rect to whole pixels, which matches the GPU scissor rect of egui_wgpu
+            job.scale_to_pixels(pixels_per_point, self.output_field_order);
+            for item in &mut job.items {
+                item.prepare();
             }
 
-            let render_in_low_precision = mesh_size.x > 4096.0 || mesh_size.y > 4096.0;
-            if render_in_low_precision {
-                draw_paint_job::<2>(
-                    self.simd_level,
-                    &self.textures,
-                    direct_draw_buffer,
-                    &clip_rect,
-                    &px_mesh,
-                    Vec2::ZERO,
-                    self.allow_raster_opt,
-                    self.convert_tris_to_rects,
-                    #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
-                    &mut self.stats,
-                );
-            } else {
-                draw_paint_job::<8>(
-                    self.simd_level,
-                    &self.textures,
-                    direct_draw_buffer,
-                    &clip_rect,
-                    &px_mesh,
-                    Vec2::ZERO,
-                    self.allow_raster_opt,
-                    self.convert_tris_to_rects,
-                    #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
-                    &mut self.stats,
-                );
-            }
+            draw_paint_job(
+                self.simd_level,
+                &self.textures,
+                direct_draw_buffer,
+                &job.clip_rect,
+                &job,
+                Vec2::ZERO,
+                self.allow_raster_opt,
+                self.convert_tris_to_rects,
+                #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
+                &self.stats,
+            );
         }
         #[cfg(feature = "raster_stats")]
         {
@@ -719,33 +697,6 @@ impl RendererInner {
                 }
             }
         }
-    }
-
-    fn prim_prepare_px_mesh(
-        &self,
-        pixels_per_point: f32,
-        mut job: PaintJob,
-    ) -> Option<(egui::Rect, Vec2, Vec2, PaintJob)> {
-        job.items.retain(|item| match item {
-            JobItem::Mesh(mesh) => !mesh.vertices.is_empty() && !mesh.indices.is_empty(),
-            JobItem::Box(_) | JobItem::Text(_) => true,
-        });
-        if job.items.is_empty() {
-            return None;
-        }
-        // Rasterizers round the clip rect to whole pixels, which matches the GPU scissor rect of egui_wgpu
-        job.scale_to_pixels(pixels_per_point, self.output_field_order);
-
-        let mut mesh_min = egui::Vec2::splat(f32::MAX);
-        let mut mesh_max = egui::Vec2::splat(-f32::MAX);
-        for item in &mut job.items {
-            if let Some((min, max)) = item.prepare() {
-                mesh_min = mesh_min.min(min);
-                mesh_max = mesh_max.max(max);
-            }
-        }
-
-        Some((job.clip_rect, mesh_min, mesh_max, job))
     }
 
     /// Hashed with the texture's id to see its new contents, 0 for a missing one

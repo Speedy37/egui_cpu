@@ -22,7 +22,7 @@ use fearless_simd::{Level, Simd};
 
 /// Draws the items of a paint job in order.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_paint_job<const SUBPIX_BITS: i32>(
+pub fn draw_paint_job(
     level: Level,
     textures: &HashMap<egui::TextureId, EguiTexture>,
     buffer: &mut BufferMutRef,
@@ -34,7 +34,7 @@ pub fn draw_paint_job<const SUBPIX_BITS: i32>(
     #[cfg(all(feature = "raster_stats", not(feature = "rayon")))] stats: &crate::stats::RenderStats,
 ) {
     for item in &job.items {
-        draw_item::<SUBPIX_BITS>(
+        draw_item(
             level,
             textures,
             buffer,
@@ -50,7 +50,7 @@ pub fn draw_paint_job<const SUBPIX_BITS: i32>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_item<const SUBPIX_BITS: i32>(
+pub fn draw_item(
     level: Level,
     textures: &HashMap<egui::TextureId, EguiTexture>,
     buffer: &mut BufferMutRef,
@@ -62,7 +62,7 @@ pub fn draw_item<const SUBPIX_BITS: i32>(
     #[cfg(all(feature = "raster_stats", not(feature = "rayon")))] stats: &crate::stats::RenderStats,
 ) {
     match item {
-        JobItem::Mesh(mesh) => draw_egui_mesh::<SUBPIX_BITS>(
+        JobItem::Mesh(mesh) => draw_egui_mesh(
             level,
             textures,
             buffer,
@@ -80,7 +80,7 @@ pub fn draw_item<const SUBPIX_BITS: i32>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw_egui_mesh<const SUBPIX_BITS: i32>(
+pub fn draw_egui_mesh(
     level: Level,
     textures: &HashMap<egui::TextureId, EguiTexture>,
     buffer: &mut BufferMutRef,
@@ -91,7 +91,7 @@ pub fn draw_egui_mesh<const SUBPIX_BITS: i32>(
     convert_tris_to_rects: bool,
     #[cfg(all(feature = "raster_stats", not(feature = "rayon")))] stats: &crate::stats::RenderStats,
 ) {
-    fearless_simd::dispatch!(level, simd => draw_egui_mesh_impl::<SUBPIX_BITS>(
+    fearless_simd::dispatch!(level, simd => draw_egui_mesh_impl(
         simd,
         textures,
         buffer,
@@ -106,7 +106,7 @@ pub fn draw_egui_mesh<const SUBPIX_BITS: i32>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
+fn draw_egui_mesh_impl(
     simd: impl Simd,
     textures: &HashMap<egui::TextureId, EguiTexture>,
     buffer: &mut BufferMutRef,
@@ -146,15 +146,13 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
     let mut i = 0;
     // Get texture
     while i < indices.len() {
-        if allow_raster_opt
-            && let Some(fan) = ConvexFan::find::<SUBPIX_BITS>(vertices, indices, i, vert_offset)
-        {
+        if allow_raster_opt && let Some(fan) = ConvexFan::find(vertices, indices, i, vert_offset) {
             // Same color as the triangle path computes for a constant color and uv
             let v = vertices[indices[i] as usize];
             let tex_color = texture.sample_bilinear(simd, vec2(v.uv.x, v.uv.y));
             let color = unorm_mult4x4_simd(simd, v.color.to_array(), tex_color);
             let alpha_blend = color[3] != 255;
-            draw_convex_fan::<SUBPIX_BITS>(simd, buffer, clip_bounds, &fan, color, alpha_blend);
+            draw_convex_fan(simd, buffer, clip_bounds, &fan, color, alpha_blend);
             i += 3 * fan.tri_count;
             continue;
         }
@@ -209,7 +207,7 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
         );
 
         if !allow_raster_opt {
-            draw_tri::<SUBPIX_BITS>(simd, buffer, texture, &draw, true, true, true);
+            draw_tri(simd, buffer, texture, &draw, true, true, true);
             i += 3;
             continue;
         }
@@ -309,7 +307,7 @@ fn draw_egui_mesh_impl<const SUBPIX_BITS: i32>(
             stats_start.finish_rect(fsize, vert_uvs_vary, vert_col_vary, alpha_blend);
             i += 6;
         } else {
-            draw_tri::<SUBPIX_BITS>(
+            draw_tri(
                 simd,
                 buffer,
                 texture,
