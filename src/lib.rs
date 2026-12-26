@@ -93,7 +93,7 @@ use crate::{
     color::{egui_blend_u8_slice_simd, swizzle_rgba_bgra},
     dirty_rect::ComputeTiledDirtyRects,
     egui_texture::EguiTexture,
-    hash::Hash32,
+    hash::Hash64,
     job::{JobItem, PaintJob},
     render::{draw_paint_job, egui_orient2df},
 };
@@ -333,9 +333,9 @@ impl BufferState {
 /// Software render backend for egui.
 pub struct EguiSoftwareRender {
     /// Cache for [`SoftwareRenderCaching::BlendTiled`]
-    tiledcached_primitives: HashMap<u32, TiledCachedPrimitive>,
+    tiledcached_primitives: HashMap<u64, TiledCachedPrimitive>,
     /// Cache for [`SoftwareRenderCaching::MeshTiled`] or [`SoftwareRenderCaching::Mesh`]
-    dirtycached_primitives: HashMap<u32, MeshCachedPrimitive>,
+    dirtycached_primitives: HashMap<u64, MeshCachedPrimitive>,
     /// Internal single buffering for [`BufferState::AlwaysBlit`] or [`BufferState::AlwaysBlend`]
     canvas: Vec<[u8; 4]>,
     /// The size of `canvas`, `None` when it isn't the last frame drawn: the next one redraws all of it.
@@ -884,7 +884,7 @@ impl EguiSoftwareRenderInner {
     #[allow(clippy::too_many_arguments)]
     fn prepare_tiled<P, F, U>(
         &mut self,
-        cached_primitives: &mut HashMap<u32, P>,
+        cached_primitives: &mut HashMap<u64, P>,
         canvas_rect: DirtyRect,
         buffer_state: BufferState,
         paint_jobs: Vec<PaintJob>,
@@ -895,7 +895,7 @@ impl EguiSoftwareRenderInner {
     where
         P: DerefMut<Target = CacheReuse> + Sync + Send,
         F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, PaintJob) -> P + Sync + Send,
-        U: Fn(&mut Self, BufferStateFlag, DirtyRect, &HashMap<u32, P>),
+        U: Fn(&mut Self, BufferStateFlag, DirtyRect, &HashMap<u64, P>),
     {
         let buffer_state_flag = buffer_state.as_flag();
         let redraw_everything_this_frame = buffer_state.is_new_zeroed();
@@ -943,7 +943,7 @@ impl EguiSoftwareRenderInner {
     /// Draw the primitives seen this frame in `dirty_rect`.
     fn draw_tiled<P, R>(
         &self,
-        cached_primitives: &HashMap<u32, P>,
+        cached_primitives: &HashMap<u64, P>,
         buffer_ref: &mut BufferMutRef,
         buffer_state_flag: BufferStateFlag,
         dirty_rect: DirtyRect,
@@ -1130,7 +1130,7 @@ impl EguiSoftwareRenderInner {
 
     fn prim_prepare_update<F, P>(
         &self,
-        cached_primitives: &HashMap<u32, P>,
+        cached_primitives: &HashMap<u64, P>,
         buffer_state_flag: BufferStateFlag,
         pixels_per_point: f32,
         prim_idx: u32,
@@ -1149,69 +1149,62 @@ impl EguiSoftwareRenderInner {
 
         let cropped_min = mesh_min.max(clip_rect.min.to_vec2());
         let cropped_max = mesh_max.min(clip_rect.max.to_vec2());
-        let cropped_size = (cropped_max - cropped_min).to_pos2();
 
         let hash = {
-            let mut hasher = Hash32::new_fnv();
+            let mut hasher = Hash64::new();
 
-            hasher.hash_wrap(cropped_size.x.to_bits());
-            hasher.hash_wrap(cropped_size.y.to_bits());
+            // Where the clip rect cuts it
+            hasher.hash(cropped_min.x.to_bits(), cropped_min.y.to_bits());
+            hasher.hash(cropped_max.x.to_bits(), cropped_max.y.to_bits());
+            // Each item starts with its kind and its length
             for item in &px_mesh.items {
                 match item {
                     JobItem::Mesh(mesh) => {
-                        hasher.hash_wrap(match mesh.texture_id {
-                            egui::TextureId::Managed(id) => id as u32,
-                            egui::TextureId::User(id) => id as u32 + 9358476,
-                        });
+                        hasher.hash(0, mesh.indices.len() as u32);
+                        let (kind, id) = match mesh.texture_id {
+                            egui::TextureId::Managed(id) => (0, id),
+                            egui::TextureId::User(id) => (1, id),
+                        };
+                        hasher.hash_u64(kind);
+                        hasher.hash_u64(id);
                         for ind in &mesh.indices {
                             let v = mesh.vertices[*ind as usize];
 
                             // Tried to do this to avoid full redraws when moving a window but it was resulting in some
                             // meshes to be matches incorrectly in the ui gradient portion of the egui color test:
                             //let pos = v.pos - cropped_min;
-
-                            // It's much faster to not wrap for every field. General ordering should be sufficiently
-                            // preserved.
-                            hasher.hash(v.pos.x.to_bits());
-                            hasher.hash(v.pos.y.to_bits());
-                            hasher.hash(v.uv.x.to_bits());
-                            hasher.hash(v.uv.y.to_bits());
-                            hasher.hash(u32::from_le_bytes(v.color.to_array()));
-                            hasher.fnv_wrap();
+                            hasher.hash(v.pos.x.to_bits(), v.pos.y.to_bits());
+                            hasher.hash(v.uv.x.to_bits(), v.uv.y.to_bits());
+                            hasher.hash(u32::from_le_bytes(v.color.to_array()), 0);
                         }
-                        hasher.hash_wrap(mesh.indices.len() as u32);
                     }
                     JobItem::Box(shape) => {
+                        hasher.hash(1, u32::from_le_bytes(shape.corner_segments));
                         let cr = shape.corner_radius;
-                        for f in [
-                            shape.rect.min.x,
-                            shape.rect.min.y,
-                            shape.rect.max.x,
-                            shape.rect.max.y,
-                            cr.nw,
-                            cr.ne,
-                            cr.sw,
-                            cr.se,
-                            shape.stroke_width,
-                            shape.feathering,
-                            shape.hole.min.x,
-                            shape.hole.min.y,
-                            shape.hole.max.x,
-                            shape.hole.max.y,
+                        for [a, b] in [
+                            [shape.rect.min.x, shape.rect.min.y],
+                            [shape.rect.max.x, shape.rect.max.y],
+                            [cr.nw, cr.ne],
+                            [cr.sw, cr.se],
+                            [shape.stroke_width, shape.feathering],
+                            [shape.hole.min.x, shape.hole.min.y],
+                            [shape.hole.max.x, shape.hole.max.y],
                         ] {
-                            hasher.hash(f.to_bits());
+                            hasher.hash(a.to_bits(), b.to_bits());
                         }
-                        hasher.hash(u32::from_le_bytes(shape.corner_segments));
-                        hasher.hash(u32::from_le_bytes(shape.fill.to_array()));
-                        hasher.hash(u32::from_le_bytes(shape.stroke.to_array()));
-                        hasher.fnv_wrap();
+                        hasher.hash(
+                            u32::from_le_bytes(shape.fill.to_array()),
+                            u32::from_le_bytes(shape.stroke.to_array()),
+                        );
                     }
                     JobItem::Text(text) => {
+                        hasher.hash(2, text.galley.rows.len() as u32);
+                        hasher.hash(text.pixels_per_point.to_bits(), 0);
                         // The glyphs as they are drawn: their rects, atlas rects and colors
                         for row in &text.galley.rows {
                             let row_pos = text.pos + row.pos.to_vec2();
-                            hasher.hash(row_pos.x.to_bits());
-                            hasher.hash(row_pos.y.to_bits());
+                            hasher.hash(row_pos.x.to_bits(), row_pos.y.to_bits());
+                            hasher.hash(row.glyphs.len() as u32, 0);
                             let mesh = &row.visuals.mesh;
                             for glyph in &row.glyphs {
                                 if glyph.uv_rect.is_nothing() {
@@ -1221,18 +1214,15 @@ impl EguiSoftwareRenderInner {
                                 let (left_top, right_bottom) =
                                     (mesh.vertices[first], mesh.vertices[first + 3]);
                                 let color = text.glyph_color(left_top.color, glyph.is_color);
-                                hasher.hash(left_top.pos.x.to_bits());
-                                hasher.hash(left_top.pos.y.to_bits());
-                                hasher.hash(right_bottom.pos.x.to_bits());
-                                hasher.hash(right_bottom.pos.y.to_bits());
-                                hasher.hash(left_top.uv.x.to_bits());
-                                hasher.hash(left_top.uv.y.to_bits());
-                                hasher.hash(u32::from_le_bytes(color.to_array()));
-                                hasher.fnv_wrap();
+                                hasher.hash(left_top.pos.x.to_bits(), left_top.pos.y.to_bits());
+                                hasher.hash(
+                                    right_bottom.pos.x.to_bits(),
+                                    right_bottom.pos.y.to_bits(),
+                                );
+                                hasher.hash(left_top.uv.x.to_bits(), left_top.uv.y.to_bits());
+                                hasher.hash(u32::from_le_bytes(color.to_array()), 0);
                             }
                         }
-                        hasher.hash(text.pixels_per_point.to_bits());
-                        hasher.fnv_wrap();
                     }
                 }
             }
@@ -1346,7 +1336,7 @@ impl EguiSoftwareRenderInner {
 
     fn render_prims_to_cache<F, P>(
         &self,
-        cached_primitives: &mut HashMap<u32, P>,
+        cached_primitives: &mut HashMap<u64, P>,
         buffer_state_flag: BufferStateFlag,
         paint_jobs: Vec<PaintJob>,
         pixels_per_point: f32,
@@ -1589,7 +1579,7 @@ impl EguiSoftwareRenderInner {
         &mut self,
         buffer_state_flag: BufferStateFlag,
         _canvas_rect: DirtyRect,
-        cached_primitives: &HashMap<u32, TiledCachedPrimitive>,
+        cached_primitives: &HashMap<u64, TiledCachedPrimitive>,
     ) {
         #[cfg(feature = "raster_stats")]
         let start = std::time::Instant::now();
@@ -1625,7 +1615,7 @@ impl EguiSoftwareRenderInner {
         &mut self,
         buffer_state_flag: BufferStateFlag,
         canvas_rect: DirtyRect,
-        cached_primitives: &HashMap<u32, MeshCachedPrimitive>,
+        cached_primitives: &HashMap<u64, MeshCachedPrimitive>,
     ) {
         #[cfg(feature = "raster_stats")]
         let start = std::time::Instant::now();
@@ -1652,7 +1642,7 @@ impl EguiSoftwareRenderInner {
         &mut self,
         buffer_state_flag: BufferStateFlag,
         canvas_rect: DirtyRect,
-        cached_primitives: &HashMap<u32, P>,
+        cached_primitives: &HashMap<u64, P>,
     ) -> DirtyRect
     where
         P: Deref<Target = CacheReuse>,
@@ -1822,8 +1812,8 @@ fn update_canvas_tile(
 }
 
 enum CacheUpdate<P> {
-    CacheReuse(u32, CacheReuse),
-    New(u32, P),
+    CacheReuse(u64, CacheReuse),
+    New(u64, P),
     None,
 }
 
@@ -2282,6 +2272,38 @@ mod tests {
             })
         };
         assert_cached_frames_match_full_renders("horizontal", frames(vec2(20.0, 0.0)));
+        // x and y stay equal
+        assert_cached_frames_match_full_renders("diagonal", frames(vec2(20.0, 20.0)));
+    }
+
+    #[test]
+    fn cache_sees_moved_clip_rect() {
+        let frames = [10.0, 50.0, 130.0].map(|x| {
+            let shape = egui::Shape::rect_filled(square(0.0, 0.0, 256.0), 0.0, egui::Color32::RED);
+            (
+                vec![clipped(square(x, 20.0, 40.0), shape)],
+                Default::default(),
+            )
+        });
+        assert_cached_frames_match_full_renders("clip", frames);
+    }
+
+    #[test]
+    fn cache_sees_removed_shapes() {
+        let canvas = square(0.0, 0.0, 256.0);
+        let shape = |x| {
+            let color = egui::Color32::from_rgba_unmultiplied(255, 0, 0, 128);
+            clipped(
+                square(x, 10.0, 40.0),
+                egui::Shape::rect_filled(canvas, 0.0, color),
+            )
+        };
+        let frames = [
+            (vec![shape(10.0), shape(100.0)], Default::default()),
+            (vec![shape(10.0)], Default::default()),
+            (vec![], Default::default()),
+        ];
+        assert_cached_frames_match_full_renders("removed", frames);
     }
 
     /// The internal canvas of `AlwaysBlit` isn't reused after a frame drawn elsewhere, a resize to as many pixels, or

@@ -1,39 +1,30 @@
-pub struct Hash32(pub u32);
+/// Hashes the paint jobs into the keys of the cache: 64 bits, two values at once.
+///
+/// A job found by its hash isn't compared to the cached one, so each value must change the hash, by its place among
+/// the others too.
+pub struct Hash64(u64);
 
-impl Hash32 {
+impl Hash64 {
     #[inline(always)]
-    pub fn new_fnv() -> Self {
-        Hash32(0x811c9dc5) // FNV offset basis
+    pub fn new() -> Self {
+        Self(0x243f_6a88_85a3_08d3) // digits of pi
     }
 
     #[inline(always)]
-    pub fn hash_wrap(&mut self, v: u32) {
-        self.hash(v);
-        self.fnv_wrap();
+    pub fn hash(&mut self, a: u32, b: u32) {
+        self.hash_u64(u64::from(a) | (u64::from(b) << 32));
+    }
+
+    /// The halves of the 128 bits product xored together, as wyhash does: each bit of `v` and of the values before
+    /// it reaches all of the hash.
+    #[inline(always)]
+    pub fn hash_u64(&mut self, v: u64) {
+        let product = u128::from(self.0 ^ v) * 0x9e37_79b9_7f4a_7c15;
+        self.0 = (product as u64) ^ ((product >> 64) as u64);
     }
 
     #[inline(always)]
-    pub fn hash(&mut self, v: u32) {
-        self.0 ^= hash32(v);
-    }
-
-    #[inline(always)]
-    pub fn fnv_wrap(&mut self) {
-        self.0 = self.0.wrapping_mul(0x01000193); // FNV prime
-    }
-
-    pub fn finalize(&self) -> u32 {
+    pub fn finalize(&self) -> u64 {
         self.0
     }
-}
-
-#[inline(always)]
-fn hash32(x: u32) -> u32 {
-    // from https://nullprogram.com/blog/2018/07/31/
-    let mut x = x ^ (x >> 16);
-    x = x.overflowing_mul(0x7feb352d).0;
-    x = x ^ (x >> 15);
-    x = x.overflowing_mul(0x846ca68b).0;
-    x = x ^ (x >> 16);
-    x
 }
