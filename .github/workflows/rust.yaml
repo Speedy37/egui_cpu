@@ -11,6 +11,9 @@ jobs:
   build:
     name: ${{ matrix.os }} / rust-${{ matrix.toolchain }}
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: egui_software_backend
 
     strategy:
       fail-fast: false
@@ -20,11 +23,20 @@ jobs:
           - macos-latest
           - windows-latest
         toolchain:
-          - 1.92.0
+          - 1.95.0
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          path: egui_software_backend
+
+      # Cargo.toml expects it next to this repository
+      - name: Checkout pixel_surface
+        uses: actions/checkout@v4
+        with:
+          repository: Speedy37/pixel_surface
+          path: pixel_surface
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@v1
@@ -34,6 +46,8 @@ jobs:
 
       - name: Set up cargo cache
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: egui_software_backend
 
       - name: Install Mesa Vulkan drivers (Linux)
         if: runner.os == 'Linux'
@@ -65,7 +79,9 @@ jobs:
           path: "**/tests/tmp"
 
       - name: Clippy
-        run: cargo clippy --locked --release -- -D warnings
+        run: |
+          cargo clippy --all --all-targets --release -- -D warnings
+          cargo clippy --all --all-targets --all-features --release -- -D warnings
 
   cargo-deny:
     strategy:
@@ -89,10 +105,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: egui_software_backend
+
+      # Cargo.toml expects it next to this repository
+      - name: Checkout pixel_surface
+        uses: actions/checkout@v4
+        with:
+          repository: Speedy37/pixel_surface
+          path: pixel_surface
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          rust-version: "1.92.0"
+          rust-version: "1.95.0"
+          manifest-path: ./egui_software_backend/Cargo.toml
           log-level: error
           command: check
           arguments: --target  ${{ matrix.target }}
