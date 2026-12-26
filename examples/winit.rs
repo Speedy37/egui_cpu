@@ -1,7 +1,7 @@
 use egui::ViewportCommand;
+use egui_cpu::{Backend, Config};
 use egui_demo_lib::ColorTest;
 use egui_demo_lib::DemoWindows;
-use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
 
 struct EguiApp {
     demo: DemoWindows,
@@ -36,8 +36,8 @@ impl eframe::App for EguiApp {
     }
 }
 
-impl egui_software_backend::App for EguiApp {
-    fn update(&mut self, ctx: &egui::Context, backend: &mut SoftwareBackend) {
+impl egui_cpu::App for EguiApp {
+    fn update(&mut self, ctx: &egui::Context, backend: &mut Backend) {
         ctx.root_ui(|ui| {
             self.ui(ui);
 
@@ -60,13 +60,13 @@ impl egui_software_backend::App for EguiApp {
 }
 
 fn main() {
-    let settings = SoftwareBackendAppConfiguration::new().viewport_builder(
+    let settings = Config::new().viewport_builder(
         egui::ViewportBuilder::default()
             .with_inner_size([1600.0, 900.0])
-            .with_title("egui software backend"),
+            .with_title("egui_cpu"),
     );
 
-    egui_software_backend::run_app_with_software_backend(settings, EguiApp::new)
+    egui_cpu::run_app(settings, EguiApp::new)
         //Can fail if winit fails to create the window
         .expect("Failed to run app")
 }

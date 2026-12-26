@@ -1,6 +1,6 @@
 #[cfg(feature = "raster_stats")]
 use crate::stats::RenderStats;
-use crate::{BufferMutRef, ColorFieldOrder, DirtyRect, EguiSoftwareRender, SoftwareRenderCaching};
+use crate::{BufferMutRef, Caching, ColorFieldOrder, DirtyRect, Renderer};
 use egui::{
     Color32, ColorImage, Context, ScreenshotCallback, ViewportBuilder, ViewportCommand,
     ViewportEvent, ViewportId, ViewportInfo,
@@ -20,9 +20,9 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
-/// Errors that can occur when using the egui software backend with winit.
+/// Errors that can occur when running an app with winit.
 #[derive(Debug)]
-pub enum SoftwareBackendAppError {
+pub enum AppError {
     /// The pixel buffer of the window, managed by [`pixel_surface`], failed.
     Surface {
         error: pixel_surface::Error,
@@ -35,47 +35,41 @@ pub enum SoftwareBackendAppError {
     /// The event loop has errored in addition to an error from the software renderer
     SuppressedEventLoop {
         event_loop_error: Box<dyn Error>,
-        suppressed: Box<SoftwareBackendAppError>,
+        suppressed: Box<AppError>,
     },
 
     /// Error when calling winit create_window
     CreateWindowOs(Box<dyn Error>),
 }
 
-impl Display for SoftwareBackendAppError {
+impl Display for AppError {
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
         match self {
-            SoftwareBackendAppError::Surface { function, .. } => {
+            AppError::Surface { function, .. } => {
                 f.write_str("error calling ")?;
                 f.write_str(function)
             }
-            SoftwareBackendAppError::EventLoop(_) => f.write_str("winit event loop has errored"),
-            SoftwareBackendAppError::SuppressedEventLoop { .. } => {
+            AppError::EventLoop(_) => f.write_str("winit event loop has errored"),
+            AppError::SuppressedEventLoop { .. } => {
                 f.write_str("software renderer and winit event loop have both errored")
             }
-            SoftwareBackendAppError::CreateWindowOs(_) => {
-                f.write_str("os error calling winit::create_window")
-            }
+            AppError::CreateWindowOs(_) => f.write_str("os error calling winit::create_window"),
         }
     }
 }
 
-impl Error for SoftwareBackendAppError {
+impl Error for AppError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            SoftwareBackendAppError::SuppressedEventLoop { suppressed, .. } => {
-                Some(suppressed as &dyn Error)
-            }
-            SoftwareBackendAppError::Surface { error, .. } => Some(error),
+            AppError::SuppressedEventLoop { suppressed, .. } => Some(suppressed as &dyn Error),
+            AppError::Surface { error, .. } => Some(error),
             _ => None,
         }
     }
 }
 
-impl SoftwareBackendAppError {
-    fn surface(
-        function: &'static str,
-    ) -> impl FnOnce(pixel_surface::Error) -> SoftwareBackendAppError {
+impl AppError {
+    fn surface(function: &'static str) -> impl FnOnce(pixel_surface::Error) -> AppError {
         move |error| Self::Surface { error, function }
     }
 }
@@ -86,7 +80,7 @@ impl SoftwareBackendAppError {
 /// Winit App State machine, that handles all states of our application.
 enum WinitAppStateMachine<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp> {
     /// The app has died, either without or with some sort of error.
-    Dead(Option<SoftwareBackendAppError>),
+    Dead(Option<AppError>),
 
     /// The app is configured, but the window has not been created yet.
     /// Transitions into WindowInitialized (resume).
@@ -108,8 +102,8 @@ struct ConfiguredAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiAp
     // Fields of a struct are dropped in declaration order. https://doc.rust-lang.org/reference/destructors.html
     egui_context: Context,
     /////////////////// END OF DANGER ZONE//////////////////////////////////////
-    config: SoftwareBackendAppConfiguration,
-    renderer: EguiSoftwareRender,
+    config: Config,
+    renderer: Renderer,
     egui_app_factory: EguiAppFactory,
 }
 
@@ -121,8 +115,8 @@ struct WindowInitializedAppState<EguiApp: App, EguiAppFactory: FnMut(Context) ->
     egui_context: Context,
     window: Rc<Window>,
     /////////////////// END OF DANGER ZONE//////////////////////////////////////
-    config: SoftwareBackendAppConfiguration,
-    renderer: EguiSoftwareRender,
+    config: Config,
+    renderer: Renderer,
     egui_app_factory: EguiAppFactory,
 }
 
@@ -136,9 +130,9 @@ struct RunningEguiAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiA
     egui_winit: egui_winit::State,
     window: Rc<Window>,
     /////////////////// END OF DANGER ZONE//////////////////////////////////////
-    config: SoftwareBackendAppConfiguration,
+    config: Config,
     last_frame_time: Option<Duration>,
-    renderer: EguiSoftwareRender,
+    renderer: Renderer,
     egui_app_factory: EguiAppFactory,
     egui_app: EguiApp,
     /// What the app is told about the window
@@ -169,7 +163,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
     pub(crate) fn create_window(
         mut self,
         elwt: &ActiveEventLoop,
-    ) -> Result<WindowInitializedAppState<EguiApp, EguiAppFactory>, SoftwareBackendAppError> {
+    ) -> Result<WindowInitializedAppState<EguiApp, EguiAppFactory>, AppError> {
         // !BUG IN WAYLAND!
         // If resizable is false during window creation you can never make the window resizable again.
         // We always force None before we call into egui_winit and set it on the window object later.
@@ -186,7 +180,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         self.config.viewport_builder.resizable = Some(resizable);
 
         let window = window
-            .map_err(|ose| SoftwareBackendAppError::CreateWindowOs(Box::new(ose)))
+            .map_err(|ose| AppError::CreateWindowOs(Box::new(ose)))
             .map(Rc::new)?;
 
         window.set_resizable(resizable);
@@ -206,7 +200,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 {
     pub(crate) fn create_surface(
         mut self,
-    ) -> Result<RunningEguiAppState<EguiApp, EguiAppFactory>, SoftwareBackendAppError> {
+    ) -> Result<RunningEguiAppState<EguiApp, EguiAppFactory>, AppError> {
         let mut alpha = if self.config.viewport_builder.transparent.unwrap_or(false) {
             pixel_surface::Alpha::Premultiplied
         } else {
@@ -220,9 +214,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             }
             surface => surface,
         }
-        .map_err(SoftwareBackendAppError::surface(
-            "pixel_surface::Surface::new",
-        ))?;
+        .map_err(AppError::surface("pixel_surface::Surface::new"))?;
         debug_assert_eq!(
             surface.format(),
             NATIVE_FORMAT.1,
@@ -280,8 +272,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 {
     /// Create a new application.
     pub(crate) fn new(
-        config: SoftwareBackendAppConfiguration,
-        renderer: EguiSoftwareRender,
+        config: Config,
+        renderer: Renderer,
         egui_app_factory: EguiAppFactory,
         egui_context: Context,
     ) -> Self {
@@ -465,7 +457,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
     }
 
     /// Runs the frame that is due, or waits for the next one.
-    fn about_to_wait(&mut self, elwt: &ActiveEventLoop) -> Result<(), SoftwareBackendAppError> {
+    fn about_to_wait(&mut self, elwt: &ActiveEventLoop) -> Result<(), AppError> {
         elwt.set_control_flow(ControlFlow::Wait);
 
         let is_due = |at: Option<Instant>| at.is_some_and(|at| at <= Instant::now());
@@ -494,7 +486,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         window_id: WindowId,
         event: WindowEvent,
         elwt: &ActiveEventLoop,
-    ) -> Result<(), SoftwareBackendAppError> {
+    ) -> Result<(), AppError> {
         elwt.set_control_flow(ControlFlow::Wait);
 
         if window_id != self.window.id() {
@@ -526,7 +518,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
     }
 
     /// Runs the app and draws what changed, or exits if the window was asked to close.
-    fn run_frame(&mut self, elwt: &ActiveEventLoop) -> Result<(), SoftwareBackendAppError> {
+    fn run_frame(&mut self, elwt: &ActiveEventLoop) -> Result<(), AppError> {
         let start = Instant::now();
 
         // This frame asks again if it needs another one.
@@ -537,9 +529,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 
         self.surface
             .resize(width, height)
-            .map_err(SoftwareBackendAppError::surface(
-                "pixel_surface::Surface::resize",
-            ))?;
+            .map_err(AppError::surface("pixel_surface::Surface::resize"))?;
 
         egui_winit::update_viewport_info(
             &mut self.viewport_info,
@@ -562,7 +552,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         let mut full_output = self.egui_context.run_pass(raw_input, |ctx| {
             self.egui_app.update(
                 ctx,
-                &mut SoftwareBackend {
+                &mut Backend {
                     last_frame_time: self.last_frame_time,
                     #[cfg(feature = "raster_stats")]
                     stats: self.renderer.stats(),
@@ -625,7 +615,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         damage: Vec<DirtyRect>,
         [width, height]: [u32; 2],
         screenshots: Vec<ScreenshotCallback>,
-    ) -> Result<(), SoftwareBackendAppError> {
+    ) -> Result<(), AppError> {
         let damage: pixel_surface::Region = damage
             .into_iter()
             .map(|r| pixel_surface::Rect::new(r.min_x, r.min_y, r.width(), r.height()))
@@ -633,9 +623,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         let Some(mut frame) = self
             .surface
             .begin()
-            .map_err(SoftwareBackendAppError::surface(
-                "pixel_surface::Surface::begin",
-            ))?
+            .map_err(AppError::surface("pixel_surface::Surface::begin"))?
         else {
             // There is no buffer to draw in, for a hidden window for example: draw another frame later.
             self.screenshots.splice(0..0, screenshots);
@@ -674,9 +662,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         let present_start = std::time::Instant::now();
         frame
             .present(damage)
-            .map_err(SoftwareBackendAppError::surface(
-                "pixel_surface::Frame::present",
-            ))?;
+            .map_err(AppError::surface("pixel_surface::Frame::present"))?;
         #[cfg(feature = "raster_stats")]
         {
             self.renderer.stats().winit_present.mark(present_start);
@@ -774,14 +760,14 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 ///
 /// # Example
 /// ```rust
-///  use egui_software_backend::{App, SoftwareBackend};
+///  use egui_cpu::{App, Backend};
 ///
 /// struct MyApp {
 ///
 /// }
 ///
 /// impl App for MyApp {
-///     fn update(&mut self, ctx: &egui::Context, backend: &mut SoftwareBackend) {
+///     fn update(&mut self, ctx: &egui::Context, backend: &mut Backend) {
 ///
 ///        ctx.root_ui(|ui| {
 ///        ui.label(format!(
@@ -793,14 +779,14 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 /// }
 ///
 /// ```
-pub struct SoftwareBackend {
+pub struct Backend {
     last_frame_time: Option<Duration>,
 
     #[cfg(feature = "raster_stats")]
     stats: Arc<RenderStats>,
 }
 
-impl SoftwareBackend {
+impl Backend {
     /// Returns the rendering duration of the last frame if this information is available.
     /// Returns none otherwise.
     pub fn last_frame_time(&self) -> Option<Duration> {
@@ -822,31 +808,31 @@ pub trait App {
     /// Send [`ViewportCommand::CancelClose`] in that frame to keep the window open.
     ///
     /// It is also called while the window is hidden or minimized, at most 10 times per second.
-    fn update(&mut self, ctx: &Context, software_backend: &mut SoftwareBackend);
+    fn update(&mut self, ctx: &Context, backend: &mut Backend);
 
     /// Called once, when the window closes, after its last frame.
     fn on_exit(&mut self, _ctx: &Context) {}
 }
 
-/// Used to initialize the software render backend app, renderer, and winit configuration.
+/// The configuration of the window and of the renderer.
 #[derive(Debug, Clone)]
-pub struct SoftwareBackendAppConfiguration {
+pub struct Config {
     /// The underlying egui viewport builder that is used to create the window with winit.
     pub viewport_builder: ViewportBuilder,
 
     /// Define the caching mode of the renderer
     ///
-    /// Default is [`SoftwareRenderCaching::Tiles`]!
-    pub caching: SoftwareRenderCaching,
+    /// Default is [`Caching::Tiles`]!
+    pub caching: Caching,
 }
 
-impl SoftwareBackendAppConfiguration {
+impl Config {
     /// The default configuration: a window of 320x200 points.
     pub fn new() -> Self {
         Self {
             // CGA
             viewport_builder: ViewportBuilder::default().with_inner_size([320.0, 200.0]),
-            caching: SoftwareRenderCaching::Tiles,
+            caching: Caching::Tiles,
         }
     }
 
@@ -858,14 +844,14 @@ impl SoftwareBackendAppConfiguration {
 
     /// Define the caching mode of the renderer
     ///
-    /// Default is [`SoftwareRenderCaching::Tiles`]!
-    pub const fn caching(mut self, caching: SoftwareRenderCaching) -> Self {
+    /// Default is [`Caching::Tiles`]!
+    pub const fn caching(mut self, caching: Caching) -> Self {
         self.caching = caching;
         self
     }
 }
 
-impl Default for SoftwareBackendAppConfiguration {
+impl Default for Config {
     fn default() -> Self {
         Self::new()
     }
@@ -909,16 +895,15 @@ fn screenshot(
 }
 
 /// Starts the app.
-pub fn run_app_with_software_backend<T: App>(
-    settings: SoftwareBackendAppConfiguration,
+pub fn run_app<T: App>(
+    settings: Config,
     egui_app_factory: impl FnMut(Context) -> T,
-) -> Result<(), SoftwareBackendAppError> {
-    let egui_software_render =
-        EguiSoftwareRender::new(NATIVE_FORMAT.0).with_caching(settings.caching);
+) -> Result<(), AppError> {
+    let renderer = Renderer::new(NATIVE_FORMAT.0).with_caching(settings.caching);
 
     let event_loop: EventLoop<UserEvent> = EventLoop::with_user_event()
         .build()
-        .map_err(|e| SoftwareBackendAppError::EventLoop(Box::new(e)))?;
+        .map_err(|e| AppError::EventLoop(Box::new(e)))?;
 
     let egui_ctx = Context::default();
 
@@ -935,24 +920,17 @@ pub fn run_app_with_software_backend<T: App>(
             .ok();
     });
 
-    let mut app = WinitAppStateMachine::new(
-        settings.clone(),
-        egui_software_render,
-        egui_app_factory,
-        egui_ctx,
-    );
+    let mut app = WinitAppStateMachine::new(settings.clone(), renderer, egui_app_factory, egui_ctx);
 
     if let Err(event_loop_error) = event_loop.run_app(&mut app) {
         if let WinitAppStateMachine::Dead(Some(app_err)) = app {
-            return Err(SoftwareBackendAppError::SuppressedEventLoop {
+            return Err(AppError::SuppressedEventLoop {
                 event_loop_error: Box::new(event_loop_error),
                 suppressed: Box::new(app_err),
             });
         }
 
-        return Err(SoftwareBackendAppError::EventLoop(Box::new(
-            event_loop_error,
-        )));
+        return Err(AppError::EventLoop(Box::new(event_loop_error)));
     }
 
     if let WinitAppStateMachine::Dead(Some(app_err)) = app {

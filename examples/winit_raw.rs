@@ -1,8 +1,6 @@
 use argh::{FromArgValue, FromArgs};
+use egui_cpu::{BufferMutRef, Caching, ColorFieldOrder, DirtyRect, Renderer};
 use egui_demo_lib::ColorTest;
-use egui_software_backend::{
-    BufferMutRef, ColorFieldOrder, DirtyRect, EguiSoftwareRender, SoftwareRenderCaching,
-};
 use pixel_surface::{Alpha, Rect, Region, Surface};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -40,12 +38,11 @@ struct Args {
 }
 
 /// The modes to choose from while it runs.
-const MODES: &[SoftwareRenderCaching] =
-    &[SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct];
+const MODES: &[Caching] = &[Caching::Tiles, Caching::Direct];
 
 /// The window to change the mode and see what it costs.
 struct Controls {
-    caching: SoftwareRenderCaching,
+    caching: Caching,
     continuous: bool,
     /// Of the frames since the last update of `text`: the time to draw them, in seconds, and the part of the window
     /// that changed
@@ -102,15 +99,15 @@ fn main() {
     let mut egui_demo = egui_demo_lib::DemoWindows::default();
     let mut egui_color_test = ColorTest::default();
     let caching = match args.caching {
-        Some(CachingArg::Tiles) | None => SoftwareRenderCaching::Tiles,
-        Some(CachingArg::Direct) => SoftwareRenderCaching::Direct,
+        Some(CachingArg::Tiles) | None => Caching::Tiles,
+        Some(CachingArg::Direct) => Caching::Direct,
     };
     let color_order = if cfg!(target_os = "android") {
         ColorFieldOrder::Rgba
     } else {
         ColorFieldOrder::Bgra
     };
-    let mut egui_software_render = EguiSoftwareRender::new(color_order)
+    let mut renderer = Renderer::new(color_order)
         .with_allow_raster_opt(!args.no_opt)
         .with_convert_tris_to_rects(!args.no_rect)
         .with_caching(caching);
@@ -130,7 +127,7 @@ fn main() {
             let window = elwt.create_window(
                 Window::default_attributes()
                     .with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0))
-                    .with_title("egui software backend"),
+                    .with_title("egui_cpu"),
             );
             Rc::new(window.unwrap())
         },
@@ -207,25 +204,21 @@ fn main() {
 
                         #[cfg(feature = "raster_stats")]
                         egui::Window::new("Stats").show(ctx, |ui| {
-                            egui_software_render.display_stats(ui);
+                            renderer.display_stats(ui);
                         });
                     });
 
-                    if controls.caching != egui_software_render.caching() {
-                        egui_software_render.set_caching(controls.caching);
+                    if controls.caching != renderer.caching() {
+                        renderer.set_caching(controls.caching);
                         controls.frames.clear();
                     }
 
                     if core::mem::take(&mut app.new_surface) {
-                        egui_software_render.clear_cache();
+                        renderer.clear_cache();
                     }
                     // First: without any damage there is no need for a buffer.
                     let start = Instant::now();
-                    let damage = egui_software_render.prepare(
-                        [width, height],
-                        &app.egui_ctx,
-                        &mut full_output,
-                    );
+                    let damage = renderer.prepare([width, height], &app.egui_ctx, &mut full_output);
                     let mut draw_time = start.elapsed();
                     let changed: u32 = damage.iter().map(|r| r.width() * r.height()).sum();
                     let changed = changed as f32 / (width as f32 * height as f32);
@@ -247,7 +240,7 @@ fn main() {
                         });
                         let stride = frame.stride();
                         let start = Instant::now();
-                        egui_software_render.draw(
+                        renderer.draw(
                             &mut BufferMutRef::with_stride(
                                 zerocopy::transmute_mut!(frame.pixels_mut()),
                                 width,

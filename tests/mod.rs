@@ -5,9 +5,9 @@ mod tests {
 
     use egui::accesskit::Role;
     use egui::{Vec2, vec2};
+    use egui_cpu::test_render::{CpuTestRenderer, TestRenderMode};
+    use egui_cpu::{Caching, ColorFieldOrder, Renderer};
     use egui_kittest::kittest::Queryable;
-    use egui_software_backend::test_render::{EguiSoftwareTestRender, EguiSoftwareTestRenderMode};
-    use egui_software_backend::{ColorFieldOrder, EguiSoftwareRender, SoftwareRenderCaching};
     use image::{ImageBuffer, Rgba};
 
     use egui_kittest::{Harness, HarnessBuilder, TestRenderer};
@@ -168,7 +168,7 @@ mod tests {
                 "tests/tmp/gpu_px_per_point",
             );
 
-            for caching_mode in [SoftwareRenderCaching::Direct, SoftwareRenderCaching::Tiles] {
+            for caching_mode in [Caching::Direct, Caching::Tiles] {
                 let failed_px_count_thresold = if px_per_point == 1.5 {
                     // egui's checkerboard is a nearest sampled texture with uvs interpolated per pixel. At 1.5 px per
                     // point its cell edges fall on pixel centers, where our interpolation and the GPU's can round to
@@ -178,10 +178,10 @@ mod tests {
                     8
                 };
                 for buffering_mode in [
-                    EguiSoftwareTestRenderMode::Copy,
-                    EguiSoftwareTestRenderMode::Blend,
-                    EguiSoftwareTestRenderMode::SingleBuffer,
-                    EguiSoftwareTestRenderMode::SwapChain,
+                    TestRenderMode::Copy,
+                    TestRenderMode::Blend,
+                    TestRenderMode::SingleBuffer,
+                    TestRenderMode::SwapChain,
                 ] {
                     for allow_raster_opt in [false, true] {
                         for convert_tris_to_rects in [false, true] {
@@ -205,18 +205,17 @@ mod tests {
         px_per_point: f32,
         failed_px_count_thresold: i32,
         gpu_render_images: &[ImageBuffer<Rgba<u8>, Vec<u8>>],
-        caching_mode: SoftwareRenderCaching,
-        buffering_mode: EguiSoftwareTestRenderMode,
+        caching_mode: Caching,
+        buffering_mode: TestRenderMode,
         allow_raster_opt: bool,
         convert_tris_to_rects: bool,
     ) {
         // --- Render on CPU
-        let egui_software_render = EguiSoftwareRender::new(ColorFieldOrder::Rgba)
+        let renderer = Renderer::new(ColorFieldOrder::Rgba)
             .with_allow_raster_opt(allow_raster_opt)
             .with_convert_tris_to_rects(convert_tris_to_rects)
             .with_caching(caching_mode);
-        let egui_software_render =
-            EguiSoftwareTestRender::new(buffering_mode, egui_software_render);
+        let renderer = CpuTestRenderer::new(buffering_mode, renderer);
 
         let name = format!(
             "dpi{}, {:?}, {:?}{}{}",
@@ -230,11 +229,8 @@ mod tests {
                 ""
             },
         );
-        let cpu_render_images = harness_run::<T>(
-            egui_software_render,
-            px_per_point,
-            &format!("tests/tmp/cpu_{name}"),
-        );
+        let cpu_render_images =
+            harness_run::<T>(renderer, px_per_point, &format!("tests/tmp/cpu_{name}"));
 
         let mut fails = String::new();
         assert_eq!(gpu_render_images.len(), cpu_render_images.len());

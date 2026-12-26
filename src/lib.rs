@@ -1,19 +1,21 @@
-//! CPU software render backend for egui
+//! CPU renderer for egui, with an optional winit backend.
+//!
+//! A fork of [egui_software_backend](https://github.com/DGriffin91/egui_software_backend) by DGriffin91.
 //!
 //! ## Basic example usage:
 //! ```rust
-//!use egui_software_backend::{BufferMutRef, BufferState, ColorFieldOrder, EguiSoftwareRender};
+//!use egui_cpu::{BufferMutRef, BufferState, ColorFieldOrder, Renderer};
 //!let buffer = &mut vec![[0u8; 4]; 512 * 512];
 //!let mut buffer_ref = BufferMutRef::new(buffer, 512, 512);
 //!let ctx = egui::Context::default();
 //!let mut demo = egui_demo_lib::DemoWindows::default();
-//!let mut sw_render = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
+//!let mut renderer = Renderer::new(ColorFieldOrder::Bgra);
 //!
 //!let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
 //!    demo.ui(ui);
 //!});
 //!
-//!sw_render.render(
+//!renderer.render(
 //!    &mut buffer_ref,
 //!    BufferState::Unknown,
 //!    &ctx,
@@ -25,7 +27,7 @@
 //! ```rust
 //!#[cfg(all(feature = "std", feature = "winit"))]
 //!mod example {
-//!    use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
+//!    use egui_cpu::{Backend, Config};
 //!
 //!    struct EguiApp {}
 //!
@@ -36,8 +38,8 @@
 //!        }
 //!    }
 //!
-//!    impl egui_software_backend::App for EguiApp {
-//!        fn update(&mut self, ctx: &egui::Context, _backend: &mut SoftwareBackend) {
+//!    impl egui_cpu::App for EguiApp {
+//!        fn update(&mut self, ctx: &egui::Context, _backend: &mut Backend) {
 //!            ctx.root_ui(|ui| {
 //!                ui.label("Hello World!");
 //!            });
@@ -45,13 +47,13 @@
 //!    }
 //!
 //!    fn main() {
-//!        let settings = SoftwareBackendAppConfiguration::new().viewport_builder(
+//!        let settings = Config::new().viewport_builder(
 //!            egui::ViewportBuilder::default()
 //!                .with_inner_size([500.0, 300.0])
 //!                .with_title("Simple example"),
 //!        );
 //!
-//!        egui_software_backend::run_app_with_software_backend(settings, EguiApp::new)
+//!        egui_cpu::run_app(settings, EguiApp::new)
 //!            //Can fail if winit fails to create the window
 //!            .expect("Failed to run app")
 //!    }
@@ -116,10 +118,7 @@ pub use color::research;
 pub use dirty_rect::DirtyRect;
 
 #[cfg(feature = "winit")]
-pub use winit::{
-    App, SoftwareBackend, SoftwareBackendAppConfiguration, SoftwareBackendAppError,
-    run_app_with_software_backend,
-};
+pub use winit::{App, AppError, Backend, Config, run_app};
 
 const TILE_SIZE: u32 = 64;
 
@@ -132,7 +131,7 @@ pub enum ColorFieldOrder {
 
 /// Caching mode for the renderer
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SoftwareRenderCaching {
+pub enum Caching {
     /// Redraw the tiles whose content changed
     ///
     /// This is the default mode.
@@ -146,7 +145,7 @@ pub enum SoftwareRenderCaching {
     Direct,
 }
 
-struct EguiSoftwareRenderInner {
+struct RendererInner {
     textures: HashMap<egui::TextureId, EguiTexture>,
     /// The last [`EguiTexture::version`] given
     last_texture_version: u64,
@@ -154,13 +153,13 @@ struct EguiSoftwareRenderInner {
     convert_tris_to_rects: bool,
     allow_raster_opt: bool,
 
-    caching: SoftwareRenderCaching,
+    caching: Caching,
     simd_level: Level,
     #[cfg(feature = "raster_stats")]
     stats: Arc<RenderStats>,
 }
 
-/// What the buffer given to [`EguiSoftwareRender::render`] contains.
+/// What the buffer given to [`Renderer::render`] contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferState {
     /// Anything, such as a new buffer: the frame is drawn in an internal buffer, updated from a frame to the next,
@@ -173,44 +172,44 @@ pub enum BufferState {
     /// What the last frame left in it, drawn with this state too: only the changes are drawn, without a copy.
     ///
     /// It can contain anything when there is no such frame: for the first one, or after a resize,
-    /// [`EguiSoftwareRender::clear_cache`] or a frame drawn with another state, all the pixels are drawn.
+    /// [`Renderer::clear_cache`] or a frame drawn with another state, all the pixels are drawn.
     ///
-    /// For the buffers of a swap chain, older than the last frame, see [`EguiSoftwareRender::prepare`].
+    /// For the buffers of a swap chain, older than the last frame, see [`Renderer::prepare`].
     LastFrame,
 }
 
-/// Software render backend for egui.
-pub struct EguiSoftwareRender {
-    /// State of [`SoftwareRenderCaching::Tiles`]
+/// CPU renderer for egui.
+pub struct Renderer {
+    /// State of [`Caching::Tiles`]
     tiles: tiles::TileRender,
     /// The last frame drawn with [`BufferState::Unknown`] or [`BufferState::Blend`]
     canvas: Vec<[u8; 4]>,
     /// The size of `canvas`, `None` when the last frame was drawn elsewhere: the next one redraws all of it.
     canvas_size: Option<[u32; 2]>,
-    /// The paint jobs of [`SoftwareRenderCaching::Direct`], between `prepare` and `draw`.
+    /// The paint jobs of [`Caching::Direct`], between `prepare` and `draw`.
     direct_jobs: Vec<PaintJob>,
     prepared: Option<Prepared>,
-    inner: EguiSoftwareRenderInner,
+    inner: RendererInner,
 }
 
-impl EguiSoftwareRender {
+impl Renderer {
     /// # Arguments
     /// * `output_field_order` - egui textures and vertex colors will be swizzled before rendering to match the desired
     ///   output buffer order.
     pub fn new(output_field_order: ColorFieldOrder) -> Self {
-        EguiSoftwareRender {
+        Renderer {
             tiles: Default::default(),
             canvas: Vec::new(),
             canvas_size: None,
             direct_jobs: Vec::new(),
             prepared: None,
-            inner: EguiSoftwareRenderInner {
+            inner: RendererInner {
                 textures: Default::default(),
                 last_texture_version: 0,
                 output_field_order,
                 convert_tris_to_rects: true,
                 allow_raster_opt: true,
-                caching: SoftwareRenderCaching::Tiles,
+                caching: Caching::Tiles,
                 simd_level: simd_level(),
                 #[cfg(feature = "raster_stats")]
                 stats: Default::default(),
@@ -234,8 +233,8 @@ impl EguiSoftwareRender {
         self
     }
 
-    /// What is kept from a frame to the next, to draw only what changed. Default is [`SoftwareRenderCaching::Tiles`].
-    pub fn with_caching(mut self, set: SoftwareRenderCaching) -> Self {
+    /// What is kept from a frame to the next, to draw only what changed. Default is [`Caching::Tiles`].
+    pub fn with_caching(mut self, set: Caching) -> Self {
         self.inner.caching = set;
         self
     }
@@ -251,12 +250,12 @@ impl EguiSoftwareRender {
     }
 
     /// Get the caching mode of the renderer
-    pub fn caching(&self) -> SoftwareRenderCaching {
+    pub fn caching(&self) -> Caching {
         self.inner.caching
     }
 
     /// Change the caching mode of the renderer
-    pub fn set_caching(&mut self, caching: SoftwareRenderCaching) {
+    pub fn set_caching(&mut self, caching: Caching) {
         if self.inner.caching == caching {
             return;
         }
@@ -395,16 +394,16 @@ impl EguiSoftwareRender {
             .unwrap_or(DirtyRect::new_empty())
     }
 
-    /// The first half of [`EguiSoftwareRender::render`], for a buffer that can only be obtained once its damage is
+    /// The first half of [`Renderer::render`], for a buffer that can only be obtained once its damage is
     /// known: it updates the cache, and returns the rects of the pixels that changed since the previous frame, that
-    /// don't overlap: none if it is the same, and all the pixels for the first one, or after a resize, [`EguiSoftwareRender::clear_cache`] (to call when the buffers are
+    /// don't overlap: none if it is the same, and all the pixels for the first one, or after a resize, [`Renderer::clear_cache`] (to call when the buffers are
     /// lost) or a frame whose changes were not drawn.
     ///
-    /// [`EguiSoftwareRender::draw`] then draws the frame.
+    /// [`Renderer::draw`] then draws the frame.
     ///
     /// # Arguments
     /// * `size` - The width and height of the buffer that will be drawn.
-    /// * see [`EguiSoftwareRender::render`] for the others.
+    /// * see [`Renderer::render`] for the others.
     ///
     /// # Panics
     /// * `size` or `output.pixels_per_point` non positive
@@ -431,7 +430,7 @@ impl EguiSoftwareRender {
         damage
     }
 
-    /// The second half of [`EguiSoftwareRender::render`]: draws the changes of the frame in `buffer_ref`, and all the
+    /// The second half of [`Renderer::render`]: draws the changes of the frame in `buffer_ref`, and all the
     /// pixels of `missed`.
     ///
     /// `missed` are rects containing the pixels of `buffer_ref` that are not those of the previous frame: none for the
@@ -439,8 +438,8 @@ impl EguiSoftwareRender {
     /// drawn in it for an older buffer of a swap chain, and all of them for a new buffer.
     ///
     /// # Panics
-    /// * [`EguiSoftwareRender::prepare`] was not called before
-    /// * `buffer_ref` is not of the size given to [`EguiSoftwareRender::prepare`]
+    /// * [`Renderer::prepare`] was not called before
+    /// * `buffer_ref` is not of the size given to [`Renderer::prepare`]
     pub fn draw(
         &mut self,
         buffer_ref: &mut BufferMutRef,
@@ -448,7 +447,7 @@ impl EguiSoftwareRender {
     ) {
         let canvas = self.prepared.as_ref().expect("prepare before draw").canvas;
         // Direct draws everything.
-        if self.inner.caching == SoftwareRenderCaching::Tiles {
+        if self.inner.caching == Caching::Tiles {
             for missed in missed {
                 if let Some(missed) = missed.intersection(canvas) {
                     self.tiles.extend_dirty(missed);
@@ -490,11 +489,11 @@ impl EguiSoftwareRender {
         self.inner.set_textures(textures_delta);
 
         let damage = match self.inner.caching {
-            SoftwareRenderCaching::Direct => {
+            Caching::Direct => {
                 self.direct_jobs = paint_jobs;
                 vec![canvas]
             }
-            SoftwareRenderCaching::Tiles => self.tiles.prepare(
+            Caching::Tiles => self.tiles.prepare(
                 &self.inner,
                 canvas,
                 redraw_all,
@@ -520,13 +519,13 @@ impl EguiSoftwareRender {
             "the buffer is of the prepared size"
         );
         match self.inner.caching {
-            SoftwareRenderCaching::Direct => self.inner.render_direct(
+            Caching::Direct => self.inner.render_direct(
                 buffer_ref,
                 is_new_zeroed,
                 core::mem::take(&mut self.direct_jobs),
                 prepared.pixels_per_point,
             ),
-            SoftwareRenderCaching::Tiles => {
+            Caching::Tiles => {
                 #[cfg(feature = "raster_stats")]
                 let start = std::time::Instant::now();
 
@@ -549,7 +548,7 @@ impl EguiSoftwareRender {
     }
 }
 
-/// What [`EguiSoftwareRender::prepare`] leaves for [`EguiSoftwareRender::draw`].
+/// What [`Renderer::prepare`] leaves for [`Renderer::draw`].
 struct Prepared {
     /// The whole buffer.
     canvas: DirtyRect,
@@ -560,7 +559,7 @@ struct Prepared {
     pixels_per_point: f32,
 }
 
-impl EguiSoftwareRenderInner {
+impl RendererInner {
     fn free_textures<'a>(&mut self, freed: impl IntoIterator<Item = &'a egui::TextureId>) {
         for free in freed {
             self.textures.remove(free);
@@ -904,7 +903,7 @@ mod tests {
     fn same_primitives_in_a_smaller_canvas_and_back() {
         const SIZE: (u32, u32) = (640, 400);
         fn frame(
-            renderer: &mut EguiSoftwareRender,
+            renderer: &mut Renderer,
             (width, height): (u32, u32),
             color: egui::Color32,
         ) -> Vec<[u8; 4]> {
@@ -934,8 +933,8 @@ mod tests {
             );
             pixels
         }
-        let new = || EguiSoftwareRender::new(ColorFieldOrder::Rgba);
-        for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
+        let new = || Renderer::new(ColorFieldOrder::Rgba);
+        for caching in [Caching::Tiles, Caching::Direct] {
             let (red, blue) = (egui::Color32::RED, egui::Color32::BLUE);
             let mut renderer = new().with_caching(caching);
             let shown = frame(&mut renderer, SIZE, red);
@@ -957,9 +956,9 @@ mod tests {
         const SIZE: u32 = 256;
         let ctx = egui::Context::default();
         let mut failures = Vec::new();
-        for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
+        for caching in [Caching::Tiles, Caching::Direct] {
             for state in [BufferState::LastFrame, BufferState::Unknown] {
-                let new = || EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching);
+                let new = || Renderer::new(ColorFieldOrder::Rgba).with_caching(caching);
                 let mut renderer = new();
                 let mut pixels = vec![[0; 4]; as_usize(SIZE * SIZE)];
                 let mut all_textures = egui::TexturesDelta::default();
@@ -1097,8 +1096,8 @@ mod tests {
     fn a_stale_canvas_is_redrawn() {
         let canvas = square(0.0, 0.0, 256.0);
         let ctx = egui::Context::default();
-        for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
-            let draw = |renderer: &mut EguiSoftwareRender, state, (width, height), x| {
+        for caching in [Caching::Tiles, Caching::Direct] {
+            let draw = |renderer: &mut Renderer, state, (width, height), x| {
                 let shape =
                     egui::Shape::rect_filled(square(x, 10.0, 20.0), 0.0, egui::Color32::RED);
                 let mut pixels = vec![[0; 4]; as_usize(width * height)];
@@ -1114,7 +1113,7 @@ mod tests {
                 );
                 pixels
             };
-            let new = || EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching);
+            let new = || Renderer::new(ColorFieldOrder::Rgba).with_caching(caching);
             let expected = |size, x| draw(&mut new(), BufferState::LastFrame, size, x);
             let blit = BufferState::Unknown;
 
@@ -1137,8 +1136,8 @@ mod tests {
         let (red, blue) = (egui::Color32::RED, egui::Color32::BLUE);
         // The colors of the center and of two corners
         let frames = [(red, red), (blue, red), (blue, blue)];
-        for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
-            let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching);
+        for caching in [Caching::Tiles, Caching::Direct] {
+            let mut renderer = Renderer::new(ColorFieldOrder::Rgba).with_caching(caching);
             let mut buffers = [(); 2].map(|()| vec![[9; 4]; as_usize(SIZE * SIZE)]);
             let mut last_damage = Vec::new();
             for (i, (center, corners)) in frames.into_iter().enumerate() {
@@ -1166,7 +1165,7 @@ mod tests {
                 } else {
                     last_damage
                 };
-                if i == 2 && caching == SoftwareRenderCaching::Tiles {
+                if i == 2 && caching == Caching::Tiles {
                     assert_eq!(damage.len(), 2, "a rect for each corner: {damage:?}");
                 }
                 let pixels = &mut buffers[i % 2];
@@ -1223,8 +1222,8 @@ mod tests {
             for raster_opt in [false, true] {
                 for to_rects in [false, true] {
                     let mut pixels = vec![[0; 4]; as_usize(SIZE * SIZE)];
-                    EguiSoftwareRender::new(ColorFieldOrder::Rgba)
-                        .with_caching(SoftwareRenderCaching::Direct)
+                    Renderer::new(ColorFieldOrder::Rgba)
+                        .with_caching(Caching::Direct)
                         .with_allow_raster_opt(raster_opt)
                         .with_convert_tris_to_rects(to_rects)
                         .render(
@@ -1294,9 +1293,9 @@ mod tests {
             )
         };
         let other = shape(square(100.0, 100.0, 20.0), egui::Color32::BLUE);
-        for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
+        for caching in [Caching::Tiles, Caching::Direct] {
             let mut pixels = vec![[0; 4]; 128 * 128];
-            EguiSoftwareRender::new(ColorFieldOrder::Rgba)
+            Renderer::new(ColorFieldOrder::Rgba)
                 .with_caching(caching)
                 .render(
                     &mut BufferMutRef::new(&mut pixels, 128, 128),

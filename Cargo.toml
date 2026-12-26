@@ -1,9 +1,9 @@
 [package]
-name = "egui_software_backend"
-description = "A CPU software render backend for egui."
-version = "0.0.2"
+name = "egui_cpu"
+description = "A CPU renderer for egui, with an optional winit backend."
+version = "0.0.1"
 edition = "2024"
-repository = "https://github.com/DGriffin91/egui_software_backend"
+repository = "https://github.com/Speedy37/egui_cpu"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 keywords = ["egui", "raster", "software", "render", "cpu"]
@@ -63,7 +63,7 @@ default = ["std", "winit"]
 ## Runtime detection of the best SIMD level (SSE4.2, AVX2, AVX-512) on x86, the baseline one without it.
 std = ["fearless_simd/std"]
 
-## Turn on the `log` feature, that makes egui_software_backend log some errors using the [`log`](https://docs.rs/log) crate.
+## Turn on the `log` feature, that makes egui_cpu log some errors using the [`log`](https://docs.rs/log) crate.
 log = ["dep:log"]
 
 ## Enable parallel rasterization and compositing using [`rayon`](https://docs.rs/rayon).

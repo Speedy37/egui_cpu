@@ -1,4 +1,4 @@
-use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
+use egui_cpu::{Backend, Config};
 
 struct EguiApp {}
 
@@ -9,8 +9,8 @@ impl EguiApp {
     }
 }
 
-impl egui_software_backend::App for EguiApp {
-    fn update(&mut self, ctx: &egui::Context, backend: &mut SoftwareBackend) {
+impl egui_cpu::App for EguiApp {
+    fn update(&mut self, ctx: &egui::Context, backend: &mut Backend) {
         ctx.root_ui(|ui| {
             let last_frame_time = backend.last_frame_time().unwrap_or_default();
 
@@ -22,14 +22,14 @@ impl egui_software_backend::App for EguiApp {
 }
 
 fn main() {
-    let settings = SoftwareBackendAppConfiguration::new().viewport_builder(
+    let settings = Config::new().viewport_builder(
         egui::ViewportBuilder::default()
             .with_inner_size([500.0, 300.0])
             .with_title("Simple example")
             .with_resizable(false),
     );
 
-    egui_software_backend::run_app_with_software_backend(settings, EguiApp::new)
+    egui_cpu::run_app(settings, EguiApp::new)
         //Can fail if winit fails to create the window
         .expect("Failed to run app");
 }

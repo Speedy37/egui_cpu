@@ -7,7 +7,7 @@ use egui::{
     ColorImage, Context, CursorGrab, IconData, SystemTheme, TextureHandle, UserAttentionType, Vec2,
     ViewportCommand, pos2, vec2,
 };
-use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
+use egui_cpu::{Backend, Config};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
@@ -380,8 +380,8 @@ impl eframe::App for EguiApp {
     }
 }
 
-impl egui_software_backend::App for EguiApp {
-    fn update(&mut self, ctx: &Context, _backend: &mut SoftwareBackend) {
+impl egui_cpu::App for EguiApp {
+    fn update(&mut self, ctx: &Context, _backend: &mut Backend) {
         ctx.root_ui(|ui| EguiApp::update(self, ui));
     }
 
@@ -391,7 +391,7 @@ impl egui_software_backend::App for EguiApp {
 }
 
 fn main() {
-    let settings = SoftwareBackendAppConfiguration::new().viewport_builder(
+    let settings = Config::new().viewport_builder(
         egui::ViewportBuilder::default()
             .with_inner_size([500.0, 300.0])
             .with_title("Viewport Command Tester")
@@ -417,7 +417,7 @@ fn main() {
     } else {
         eprintln!("WILL RUN USING SWR");
 
-        egui_software_backend::run_app_with_software_backend(settings, EguiApp::new)
+        egui_cpu::run_app(settings, EguiApp::new)
             //Can fail if winit fails to create the window
             .expect("Failed to run app");
     }

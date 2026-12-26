@@ -6,10 +6,7 @@ use egui::{
     epaint::{ClippedShape, Shadow},
     pos2, vec2,
 };
-use egui_software_backend::{
-    BufferMutRef, BufferState, ColorFieldOrder, DirtyRect, EguiSoftwareRender,
-    SoftwareRenderCaching,
-};
+use egui_cpu::{BufferMutRef, BufferState, Caching, ColorFieldOrder, DirtyRect, Renderer};
 
 const SEEDS: u32 = 150;
 const FRAMES: usize = 25;
@@ -252,17 +249,17 @@ enum Way {
 }
 
 /// Whether all the frames are drawn with [`BufferState::Unknown`], or each one in a random way.
-fn fuzz(caching: SoftwareRenderCaching, always_copy: bool, seed: u32) {
+fn fuzz(caching: Caching, always_copy: bool, seed: u32) {
     // Spread the small seeds, never 0
     let rng = &mut Rng(seed.wrapping_mul(0x9e37_79b9) | 1);
     let pixels_per_point = [1.0, 1.0, 1.25, 1.5][rng.below(4)];
     let ctx = Context::default();
     ctx.set_pixels_per_point(pixels_per_point);
-    let new = |caching| EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching);
+    let new = |caching| Renderer::new(ColorFieldOrder::Rgba).with_caching(caching);
     let mut renderer = new(caching);
     // Its cache is cleared before each frame
     let mut full = new(caching);
-    let mut direct = new(SoftwareRenderCaching::Direct);
+    let mut direct = new(Caching::Direct);
 
     let mut size = (200, 160);
     // Starting with garbage: every pixel must be drawn.
@@ -314,7 +311,7 @@ fn fuzz(caching: SoftwareRenderCaching, always_copy: bool, seed: u32) {
 
         let (width, height) = size;
         let zeroed = || vec![[0; 4]; (width * height) as usize];
-        let reference = |renderer: &mut EguiSoftwareRender, delta: &TexturesDelta| {
+        let reference = |renderer: &mut Renderer, delta: &TexturesDelta| {
             let mut pixels = zeroed();
             renderer.clear_cache();
             renderer.render(
@@ -417,7 +414,7 @@ fn fuzz(caching: SoftwareRenderCaching, always_copy: bool, seed: u32) {
     }
 }
 
-fn fuzz_all(caching: SoftwareRenderCaching) {
+fn fuzz_all(caching: Caching) {
     for seed in 0..SEEDS {
         fuzz(caching, seed % 4 == 0, seed);
     }
@@ -425,26 +422,25 @@ fn fuzz_all(caching: SoftwareRenderCaching) {
 
 #[test]
 fn tiles_match_full_redraws() {
-    fuzz_all(SoftwareRenderCaching::Tiles);
+    fuzz_all(Caching::Tiles);
 }
 
 #[test]
 fn direct_matches_full_redraws() {
-    fuzz_all(SoftwareRenderCaching::Direct);
+    fuzz_all(Caching::Direct);
 }
 
 /// The mode changed while running: each one has the textures set, and updated, while the others were used.
 #[test]
 fn switching_modes_keeps_the_textures() {
-    const MODES: &[SoftwareRenderCaching] =
-        &[SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct];
+    const MODES: &[Caching] = &[Caching::Tiles, Caching::Direct];
     const SIZE: [u32; 2] = [200, 60];
 
     let ctx = Context::default();
-    let renderer = |mode| EguiSoftwareRender::new(ColorFieldOrder::Bgra).with_caching(mode);
+    let renderer = |mode| Renderer::new(ColorFieldOrder::Bgra).with_caching(mode);
     let mut switched = renderer(MODES[0]);
     let mut fixed: Vec<_> = MODES.iter().map(|&mode| renderer(mode)).collect();
-    let draw = |renderer: &mut EguiSoftwareRender, output: &egui::FullOutput| {
+    let draw = |renderer: &mut Renderer, output: &egui::FullOutput| {
         let mut pixels = vec![[0; 4]; (SIZE[0] * SIZE[1]) as usize];
         renderer.render(
             &mut BufferMutRef::new(&mut pixels, SIZE[0], SIZE[1]),

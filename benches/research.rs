@@ -8,7 +8,7 @@
 use criterion::{
     BenchmarkGroup, Criterion, Throughput, criterion_group, criterion_main, measurement::WallTime,
 };
-use egui_software_backend::research;
+use egui_cpu::research;
 use std::hint::black_box;
 
 /// 8 KiB per buffer

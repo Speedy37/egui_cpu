@@ -1,17 +1,23 @@
-# CPU software render backend for [egui](https://github.com/emilk/egui)
+# egui_cpu
+
+A CPU renderer for [egui](https://github.com/emilk/egui), with an optional winit backend.
+
+This is a fork of [egui_software_backend](https://github.com/DGriffin91/egui_software_backend) by
+[DGriffin91](https://github.com/DGriffin91), with contributions from
+[Alexander Schütz](https://github.com/AlexanderSchuetz97). Thanks to them for the original renderer and winit backend!
 
 ![demo](demo.png)
 
 ```rs
 let ctx = egui::Context::default();
 let mut demo = egui_demo_lib::DemoWindows::default();
-let mut sw_render = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
+let mut renderer = Renderer::new(ColorFieldOrder::Bgra);
 
 let mut out = ctx.run_ui(raw_input, |ui| {
     demo.ui(ui);
 });
 
-sw_render.render(
+renderer.render(
     buffer,
     BufferState::Unknown,
     &ctx,
@@ -21,7 +27,7 @@ sw_render.render(
 
 ## winit quickstart
 ```rust
-use egui_software_backend::{SoftwareBackend, SoftwareBackendAppConfiguration};
+use egui_cpu::{Backend, Config};
 
 struct EguiApp {}
 
@@ -32,8 +38,8 @@ impl EguiApp {
     }
 }
 
-impl egui_software_backend::App for EguiApp {
-    fn update(&mut self, ctx: &egui::Context, _backend: &mut SoftwareBackend) {
+impl egui_cpu::App for EguiApp {
+    fn update(&mut self, ctx: &egui::Context, _backend: &mut Backend) {
         ctx.root_ui(|ui| {
             ui.label("Hello World!");
         });
@@ -41,20 +47,18 @@ impl egui_software_backend::App for EguiApp {
 }
 
 fn main() {
-    let settings = SoftwareBackendAppConfiguration::new().viewport_builder(
+    let settings = Config::new().viewport_builder(
         egui::ViewportBuilder::default()
             .with_inner_size([500.0, 300.0])
             .with_title("Simple example")
             .with_resizable(false),
     );
 
-    egui_software_backend::run_app_with_software_backend(settings, EguiApp::new)
+    egui_cpu::run_app(settings, EguiApp::new)
         //Can fail if winit fails to create the window
         .expect("Failed to run app")
 }
 ```
-
-[egui_backend_selector](https://github.com/AlexanderSchuetz97/egui_backend_selector) can be used in conjunction with this crate to automatically fallback to using this software renderer at runtime. 
 
 ## Other examples
 - `examples/winit_raw.rs`: the renderer in your own winit event loop, with `pixel_surface`

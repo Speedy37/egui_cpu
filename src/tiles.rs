@@ -1,4 +1,4 @@
-//! [`SoftwareRenderCaching::Tiles`](crate::SoftwareRenderCaching::Tiles): only the tiles whose content changed are
+//! [`Caching::Tiles`](crate::Caching::Tiles): only the tiles whose content changed are
 //! drawn again.
 //!
 //! The items of the paint jobs are the commands of the frame. The hash of a tile is the one of the commands touching
@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use egui::Vec2;
 
 use crate::{
-    BufferMutRef, DirtyRect, EguiSoftwareRenderInner, TILE_SIZE, as_usize,
+    BufferMutRef, DirtyRect, RendererInner, TILE_SIZE, as_usize,
     hash::Hash64,
     job::{JobItem, PaintJob},
     render::draw_item,
@@ -52,7 +52,7 @@ impl TileRender {
     /// them with `redraw_all`.
     pub fn prepare(
         &mut self,
-        inner: &EguiSoftwareRenderInner,
+        inner: &RendererInner,
         canvas: DirtyRect,
         redraw_all: bool,
         paint_jobs: Vec<PaintJob>,
@@ -181,7 +181,7 @@ impl TileRender {
 
     pub fn draw(
         &self,
-        inner: &EguiSoftwareRenderInner,
+        inner: &RendererInner,
         buffer: &mut BufferMutRef,
         canvas: DirtyRect,
         is_new_zeroed: bool,
@@ -248,7 +248,7 @@ impl TileRender {
     /// Draws a rect of the canvas in a buffer starting at its row `min_y`.
     fn draw_rect(
         &self,
-        inner: &EguiSoftwareRenderInner,
+        inner: &RendererInner,
         buffer: &mut BufferMutRef,
         min_y: u32,
         dirty: DirtyRect,

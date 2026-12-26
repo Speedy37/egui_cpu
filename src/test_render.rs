@@ -3,38 +3,38 @@ use egui::TexturesDelta;
 use egui_kittest::TestRenderer;
 use image::ImageBuffer;
 
-use crate::{BufferMutRef, BufferState, DirtyRect, EguiSoftwareRender, as_usize};
+use crate::{BufferMutRef, BufferState, DirtyRect, Renderer, as_usize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EguiSoftwareTestRenderMode {
+pub enum TestRenderMode {
     /// With [`BufferState::Unknown`].
     Copy,
     /// With [`BufferState::Blend`].
     Blend,
     /// With [`BufferState::LastFrame`], in the same buffer.
     SingleBuffer,
-    /// [`EguiSoftwareRender::prepare`] and [`EguiSoftwareRender::draw`] in three buffers used in turn, as a swap
+    /// [`Renderer::prepare`] and [`Renderer::draw`] in three buffers used in turn, as a swap
     /// chain does: their rows are padded, they start with garbage and are brought up to date with the damage of the
     /// frames they missed.
     SwapChain,
 }
 
-/// The padding of the rows in [`EguiSoftwareTestRenderMode::SwapChain`].
+/// The padding of the rows in [`TestRenderMode::SwapChain`].
 const SWAP_CHAIN_PADDING: u32 = 7;
 const SWAP_CHAIN_BUFFERS: usize = 3;
 
-pub struct EguiSoftwareTestRender {
-    mode: EguiSoftwareTestRenderMode,
+pub struct CpuTestRenderer {
+    mode: TestRenderMode,
     /// Only the first one without a swap chain.
     buffers: [Vec<[u8; 4]>; SWAP_CHAIN_BUFFERS],
     counter: usize,
-    /// The damage of the last frames, most recent last, for [`EguiSoftwareTestRenderMode::SwapChain`].
+    /// The damage of the last frames, most recent last, for [`TestRenderMode::SwapChain`].
     damages: Vec<Vec<DirtyRect>>,
-    renderer: EguiSoftwareRender,
+    renderer: Renderer,
 }
 
-impl EguiSoftwareTestRender {
-    pub fn new(mode: EguiSoftwareTestRenderMode, renderer: EguiSoftwareRender) -> Self {
+impl CpuTestRenderer {
+    pub fn new(mode: TestRenderMode, renderer: Renderer) -> Self {
         Self {
             mode,
             buffers: Default::default(),
@@ -45,7 +45,7 @@ impl EguiSoftwareTestRender {
     }
 }
 
-impl TestRenderer for EguiSoftwareTestRender {
+impl TestRenderer for CpuTestRenderer {
     fn handle_delta(&mut self, delta: &mut TexturesDelta) {
         self.renderer.apply_textures(delta);
         delta.clear();
@@ -60,10 +60,10 @@ impl TestRenderer for EguiSoftwareTestRender {
         let height = (ctx.content_rect().height() * output.pixels_per_point).round() as u32;
         let len = crate::as_usize(width * height);
         let buffer_state = match self.mode {
-            EguiSoftwareTestRenderMode::Copy => BufferState::Unknown,
-            EguiSoftwareTestRenderMode::Blend => BufferState::Blend,
-            EguiSoftwareTestRenderMode::SingleBuffer => BufferState::LastFrame,
-            EguiSoftwareTestRenderMode::SwapChain => {
+            TestRenderMode::Copy => BufferState::Unknown,
+            TestRenderMode::Blend => BufferState::Blend,
+            TestRenderMode::SingleBuffer => BufferState::LastFrame,
+            TestRenderMode::SwapChain => {
                 return Ok(self.render_swap_chain(ctx, output, width, height));
             }
         };
@@ -94,7 +94,7 @@ fn to_draw(output: &egui::FullOutput) -> egui::FullOutput {
     }
 }
 
-impl EguiSoftwareTestRender {
+impl CpuTestRenderer {
     fn render_swap_chain(
         &mut self,
         ctx: &egui::Context,
