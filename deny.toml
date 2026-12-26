@@ -13,7 +13,6 @@ allow = [
   "BSD-2-Clause",
   "BSD-3-Clause",
   "BSL-1.0",
-  "CDLA-Permissive-2.0", # webpki-roots, only for the tests and examples
   "ISC",
   "MIT",
   "MPL-2.0",             # colored, only for the tests
