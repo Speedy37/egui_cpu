@@ -13,7 +13,7 @@ let mut out = ctx.run_ui(raw_input, |ui| {
 
 sw_render.render(
     buffer,
-    BufferState::AlwaysBlit,
+    BufferState::Unknown,
     &ctx,
     out.shapes,
     &mut out.textures_delta,

@@ -1,8 +1,7 @@
 use argh::{FromArgValue, FromArgs};
 use egui_demo_lib::ColorTest;
 use egui_software_backend::{
-    BufferMutRef, BufferState, ColorFieldOrder, DirtyRect, EguiSoftwareRender,
-    SoftwareRenderCaching,
+    BufferMutRef, ColorFieldOrder, DirtyRect, EguiSoftwareRender, SoftwareRenderCaching,
 };
 use pixel_surface::{Alpha, Rect, Surface};
 use std::rc::Rc;
@@ -91,8 +90,8 @@ impl Controls {
 
 struct AppState {
     surface: Surface<Rc<Window>>,
-    /// The size of the last frame, which redraws everything when it changes.
-    size: Option<(u32, u32)>,
+    /// Without the last frame in its buffers
+    new_surface: bool,
     egui_ctx: egui::Context,
     egui_winit: egui_winit::State,
 }
@@ -149,7 +148,7 @@ fn main() {
 
             AppState {
                 surface,
-                size: None,
+                new_surface: true,
                 egui_ctx,
                 egui_winit,
             }
@@ -217,18 +216,14 @@ fn main() {
                         controls.frames.clear();
                     }
 
-                    let buffer_state = if app.size == Some((width, height)) {
-                        BufferState::Buffer1Incremental
-                    } else {
-                        app.size = Some((width, height));
-                        BufferState::Buffer1Zeroed
-                    };
+                    if core::mem::take(&mut app.new_surface) {
+                        egui_software_render.clear_cache();
+                    }
                     // First: without any damage there is no need for a buffer.
                     let start = Instant::now();
                     let damage = egui_software_render.prepare(
                         width,
                         height,
-                        buffer_state,
                         &app.egui_ctx,
                         full_output.shapes,
                         &mut full_output.textures_delta,
@@ -241,14 +236,11 @@ fn main() {
                         let damage =
                             Rect::new(damage.min_x, damage.min_y, damage.width(), damage.height());
                         let Some(mut frame) = app.surface.begin().unwrap() else {
-                            // No buffer to draw in for now, but the renderer counts this frame as drawn: start again
-                            // from an empty one.
-                            app.surface.invalidate();
-                            app.size = None;
+                            // No buffer to draw in for now: the next frame will have the changes of this one.
                             window.request_redraw();
                             return;
                         };
-                        let redraw = frame.redraw(damage).bounds();
+                        let missed = frame.missed().bounds();
                         let stride = frame.stride();
                         let start = Instant::now();
                         egui_software_render.draw(
@@ -259,10 +251,10 @@ fn main() {
                                 stride,
                             ),
                             DirtyRect {
-                                min_x: redraw.x,
-                                min_y: redraw.y,
-                                max_x: redraw.right(),
-                                max_y: redraw.bottom(),
+                                min_x: missed.x,
+                                min_y: missed.y,
+                                max_x: missed.right(),
+                                max_y: missed.bottom(),
                             },
                         );
                         draw_time += start.elapsed();

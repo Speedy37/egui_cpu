@@ -15,7 +15,7 @@
 //!
 //!sw_render.render(
 //!    &mut buffer_ref,
-//!    BufferState::AlwaysBlit,
+//!    BufferState::Unknown,
 //!    &ctx,
 //!    out.shapes,
 //!    &mut out.textures_delta,
@@ -160,142 +160,32 @@ struct EguiSoftwareRenderInner {
     stats: Arc<RenderStats>,
 }
 
-/// Manage single, double and triple buffering buffer states
-pub struct BufferStates {
-    /// last frame
-    frame_1: (BufferState, usize),
-    /// last frame before that (for backends using double buffering).
-    frame_2: (BufferState, usize),
-    /// last frame before before that (for backends using triple buffering).
-    frame_3: (BufferState, usize),
-}
-
-impl Default for BufferStates {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BufferStates {
-    pub const fn new() -> Self {
-        Self {
-            frame_1: (BufferState::Buffer1Zeroed, 0),
-            frame_2: (BufferState::Buffer2Zeroed, 0),
-            frame_3: (BufferState::Buffer3Zeroed, 0),
-        }
-    }
-
-    /// Get the next buffer state
-    ///
-    /// * `age` is the number of frames ago this buffer was last presented (up to 3).
-    ///   So if the value is 1, it is the same as the last frame,
-    ///   and if it is 2, it is the same as the frame before that (for backends using double buffering),
-    ///   and if it is 3, it is the same as the frame before before that (for backends using triple buffering),
-    ///   If the value is 0, it is a new buffer.
-    ///
-    /// * `len` is the buffer size, if it differs the content will be marked as zeroed
-    ///
-    /// It's your responsability to ensure the provided buffer to `render` is zeroed if this returns
-    /// a zeroed variant!
-    pub fn next(&mut self, age: u8, buffer_len: usize) -> BufferState {
-        if cfg!(any(target_os = "macos", target_os = "android")) {
-            return BufferState::AlwaysBlit;
-        }
-        if age == 1 {
-            // will present last frame
-        } else if age == 2 {
-            // will present last frame before that
-            // promote last frame before that to presenting one
-            core::mem::swap(&mut self.frame_1, &mut self.frame_2);
-        } else {
-            // will present last frame before before that
-            // promote last frame before before that to presenting one
-            core::mem::swap(&mut self.frame_1, &mut self.frame_3);
-            // promote last frame before that to last frame
-            core::mem::swap(&mut self.frame_2, &mut self.frame_3);
-        }
-        let (ret, len_1) = self.frame_1;
-        self.frame_1 = (ret.to_incremental(), buffer_len);
-        if age == 0 || buffer_len != len_1 {
-            ret.to_new_zeroed()
-        } else {
-            ret
-        }
-    }
-}
-
-/// Decribe the state of the provided buffer before rendering
+/// What the buffer given to [`EguiSoftwareRender::render`] contains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferState {
-    /// The provided buffer will always be a new buffer with unspecified contents.
-    /// The rendered will do single buffering internally and __blit__ (ie. memcpy) the cached content
-    /// to the provided buffer.
-    AlwaysBlit,
+    /// Anything, such as a new buffer: the frame is drawn in an internal buffer, updated from a frame to the next,
+    /// and copied over all the pixels.
+    Unknown,
 
-    /// The provided buffer will always be a new buffer with unspecified contents.
-    /// The rendered will do single buffering internally and __blend__ the cached content
-    /// to the provided buffer.
-    AlwaysBlend,
+    /// A background to blend the frame over: it is drawn in an internal buffer, updated from a frame to the next.
+    Blend,
 
-    /// A new Buffer identified as #1, filled with zeroes
-    Buffer1Zeroed,
-    /// Buffer identified as #1 that can be updated with changes since last render
-    Buffer1Incremental,
-
-    /// A new Buffer identified as #1, filled with zeroes
-    Buffer2Zeroed,
-    /// Buffer identified as #1 that can be updated with changes since last render
-    Buffer2Incremental,
-
-    /// A new Buffer identified as #1, filled with zeroes
-    Buffer3Zeroed,
-    /// Buffer identified as #1 that can be updated with changes since last render
-    Buffer3Incremental,
-}
-
-impl BufferState {
-    #[inline]
-    pub const fn is_new_zeroed(self) -> bool {
-        match self {
-            BufferState::AlwaysBlit
-            | BufferState::AlwaysBlend
-            | BufferState::Buffer1Zeroed
-            | BufferState::Buffer2Zeroed
-            | BufferState::Buffer3Zeroed => true,
-            BufferState::Buffer1Incremental
-            | BufferState::Buffer2Incremental
-            | BufferState::Buffer3Incremental => false,
-        }
-    }
-
-    pub fn to_incremental(self) -> Self {
-        match self {
-            Self::AlwaysBlit => Self::AlwaysBlit,
-            Self::AlwaysBlend => Self::AlwaysBlend,
-            Self::Buffer1Zeroed | Self::Buffer1Incremental => Self::Buffer1Incremental,
-            Self::Buffer2Zeroed | Self::Buffer2Incremental => Self::Buffer2Incremental,
-            Self::Buffer3Zeroed | Self::Buffer3Incremental => Self::Buffer3Incremental,
-        }
-    }
-
-    pub fn to_new_zeroed(self) -> Self {
-        match self {
-            Self::AlwaysBlit => Self::AlwaysBlit,
-            Self::AlwaysBlend => Self::AlwaysBlend,
-            Self::Buffer1Zeroed | Self::Buffer1Incremental => Self::Buffer1Zeroed,
-            Self::Buffer2Zeroed | Self::Buffer2Incremental => Self::Buffer2Zeroed,
-            Self::Buffer3Zeroed | Self::Buffer3Incremental => Self::Buffer3Zeroed,
-        }
-    }
+    /// What the last frame left in it, drawn with this state too: only the changes are drawn, without a copy.
+    ///
+    /// It can contain anything when there is no such frame: for the first one, or after a resize,
+    /// [`EguiSoftwareRender::clear_cache`] or a frame drawn with another state, all the pixels are drawn.
+    ///
+    /// For the buffers of a swap chain, older than the last frame, see [`EguiSoftwareRender::prepare`].
+    LastFrame,
 }
 
 /// Software render backend for egui.
 pub struct EguiSoftwareRender {
     /// State of [`SoftwareRenderCaching::Tiles`]
     tiles: tiles::TileRender,
-    /// Internal single buffering for [`BufferState::AlwaysBlit`] or [`BufferState::AlwaysBlend`]
+    /// The last frame drawn with [`BufferState::Unknown`] or [`BufferState::Blend`]
     canvas: Vec<[u8; 4]>,
-    /// The size of `canvas`, `None` when it isn't the last frame drawn: the next one redraws all of it.
+    /// The size of `canvas`, `None` when the last frame was drawn elsewhere: the next one redraws all of it.
     canvas_size: Option<[u32; 2]>,
     /// The paint jobs of [`SoftwareRenderCaching::Direct`], between `prepare` and `draw`.
     direct_jobs: Vec<PaintJob>,
@@ -381,14 +271,11 @@ impl EguiSoftwareRender {
         self.canvas_size = None;
     }
 
-    /// Renders the given paint jobs to buffer_ref. Alternatively, when using caching
-    /// EguiSoftwareRender::render_to_canvas() and subsequently EguiSoftwareRender::blit_canvas_to_buffer() can be run
-    /// separately so that the primary rendering in render_to_canvas() can happen without a lock on the frame buffer.
-    ///
+    /// Draws a frame in `buffer_ref`.
     ///
     /// # Arguments
     /// * `buffer_ref` - Buffer to render into.
-    /// * `buffer_state` - Tell the render whats the current content of `buffer_ref`
+    /// * `buffer_state` - What `buffer_ref` contains.
     /// * `ctx` - The context that painted `shapes`, for its tessellation options and font atlas.
     /// * `shapes` - The shapes painted by egui, `FullOutput::shapes`.
     /// * `textures_delta` - The change in egui textures since last frame. Cleared once applied, as egui requires
@@ -401,7 +288,6 @@ impl EguiSoftwareRender {
     /// # Panics
     /// * `buffer_ref` width or height non positive
     /// * `pixels_per_point` non positive
-    /// * `buffer_ref` width or height must match `cached_size()` if `!redraw_everything_this_frame`
     pub fn render(
         &mut self,
         buffer_ref: &mut BufferMutRef,
@@ -431,22 +317,17 @@ impl EguiSoftwareRender {
         textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> DirtyRect {
-        let use_internal_buffer = matches!(
-            buffer_state,
-            BufferState::AlwaysBlend | BufferState::AlwaysBlit
-        );
+        let use_internal_buffer = buffer_state != BufferState::LastFrame;
         // Taken: the canvas isn't the last frame anymore if this one is drawn in `buffer_ref`
         let canvas_size = self.canvas_size.take();
-        // The state of the buffer drawn in: the internal canvas keeps the last frame
-        let mut render_state = buffer_state;
+        // The last frame isn't in the buffer drawn in
+        let mut redraw_all = canvas_size.is_some();
         let mut internal_canvas = use_internal_buffer.then(|| {
             let size = [buffer_ref.width, buffer_ref.height];
             let mut canvas = core::mem::take(&mut self.canvas);
             //^ take the canvas so we can satisfy borrow checker without another struct
-            if canvas_size == Some(size) {
-                render_state = BufferState::Buffer1Incremental;
-            } else {
-                render_state = BufferState::Buffer1Zeroed;
+            redraw_all = canvas_size != Some(size);
+            if redraw_all {
                 canvas.clear();
                 canvas.resize(as_usize(size[0] * size[1]), [0; 4]);
                 // ^ data is now cleared in a single memset call
@@ -471,12 +352,12 @@ impl EguiSoftwareRender {
         let mut dirty_rect = self.prepare_impl(
             render_buffer.width,
             render_buffer.height,
-            render_state,
+            redraw_all,
             paint_jobs,
             textures_delta,
             pixels_per_point,
         );
-        self.draw_impl(render_buffer, dirty_rect, render_state.is_new_zeroed());
+        self.draw_impl(render_buffer, use_internal_buffer && redraw_all);
 
         if let Some(canvas) = internal_canvas {
             let width = as_usize(buffer_ref.width);
@@ -484,16 +365,16 @@ impl EguiSoftwareRender {
             for (y, src) in canvas.chunks_exact(width).enumerate() {
                 let dst = &mut buffer_ref.data[y * stride..y * stride + width];
                 match buffer_state {
-                    BufferState::AlwaysBlit => {
+                    BufferState::Unknown => {
                         // memcpy
                         dst.copy_from_slice(src);
                     }
-                    BufferState::AlwaysBlend => {
+                    BufferState::Blend => {
                         fearless_simd::dispatch!(self.inner.simd_level, simd => egui_blend_u8_slice_simd(
                             simd, src, dst
                         ));
                     }
-                    _ => unreachable!(),
+                    BufferState::LastFrame => unreachable!(),
                 }
             }
 
@@ -513,42 +394,34 @@ impl EguiSoftwareRender {
     }
 
     /// The first half of [`EguiSoftwareRender::render`], for a buffer that can only be obtained once its damage is
-    /// known: it updates the cache, and returns the rect of the pixels that changed since the previous frame.
+    /// known: it updates the cache, and returns the rect of the pixels that changed since the previous frame. All of
+    /// them for the first one, or after a resize, [`EguiSoftwareRender::clear_cache`] (to call when the buffers are
+    /// lost) or a frame whose changes were not drawn.
     ///
     /// [`EguiSoftwareRender::draw`] then draws the frame.
     ///
     /// # Arguments
     /// * `width`, `height` - The size of the buffer that will be drawn.
-    /// * `buffer_state` - A `Buffer*` state: a `Buffer*Zeroed` one redraws everything, after a resize for example.
     /// * see [`EguiSoftwareRender::render`] for the others.
     ///
     /// # Panics
-    /// * `buffer_state` is [`BufferState::AlwaysBlit`] or [`BufferState::AlwaysBlend`]
     /// * `width`, `height` or `pixels_per_point` non positive
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         width: u32,
         height: u32,
-        buffer_state: BufferState,
         ctx: &egui::Context,
         shapes: Vec<egui::epaint::ClippedShape>,
         textures_delta: &mut egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> DirtyRect {
-        assert!(
-            !matches!(
-                buffer_state,
-                BufferState::AlwaysBlit | BufferState::AlwaysBlend
-            ),
-            "prepare draws in the given buffer, without the internal one"
-        );
-        self.canvas_size = None;
+        // The last frame isn't in the buffers of the caller
+        let redraw_all = self.canvas_size.take().is_some();
         let paint_jobs = self.inner.tessellate(ctx, shapes, pixels_per_point);
         let dirty_rect = self.prepare_impl(
             width,
             height,
-            buffer_state,
+            redraw_all,
             paint_jobs,
             textures_delta,
             pixels_per_point,
@@ -557,33 +430,32 @@ impl EguiSoftwareRender {
         dirty_rect
     }
 
-    /// The second half of [`EguiSoftwareRender::render`]: clears and draws the pixels of `redraw` in `buffer_ref`, the
-    /// pixels outside of it being those of the previous frame.
+    /// The second half of [`EguiSoftwareRender::render`]: draws the changes of the frame in `buffer_ref`, and all the
+    /// pixels of `missed`.
     ///
-    /// `redraw` contains the rect returned by [`EguiSoftwareRender::prepare`], and is larger for a buffer that missed
-    /// the changes of the frames before (a swap chain buffer older than the last frame).
+    /// `missed` contains the pixels of `buffer_ref` that are not those of the previous frame: none
+    /// ([`DirtyRect::new_empty`]) for the buffer of the previous frame, the changes of the frames since the last one
+    /// drawn in it for an older buffer of a swap chain, and all of them for a new buffer.
     ///
     /// # Panics
     /// * [`EguiSoftwareRender::prepare`] was not called before
     /// * `buffer_ref` is not of the size given to [`EguiSoftwareRender::prepare`]
-    pub fn draw(&mut self, buffer_ref: &mut BufferMutRef, redraw: DirtyRect) {
-        let prepared = self.prepared.as_ref().expect("prepare before draw");
-        let canvas = prepared.canvas;
-        let redraw = redraw
-            .intersection(canvas)
-            .unwrap_or(DirtyRect::new_empty());
-        // The others redraw everything.
-        if self.inner.caching == SoftwareRenderCaching::Tiles && redraw != prepared.damage {
-            self.tiles.extend_dirty(redraw);
+    pub fn draw(&mut self, buffer_ref: &mut BufferMutRef, missed: DirtyRect) {
+        let canvas = self.prepared.as_ref().expect("prepare before draw").canvas;
+        // Direct draws everything.
+        if self.inner.caching == SoftwareRenderCaching::Tiles
+            && let Some(missed) = missed.intersection(canvas)
+        {
+            self.tiles.extend_dirty(missed);
         }
-        self.draw_impl(buffer_ref, redraw, false);
+        self.draw_impl(buffer_ref, false);
     }
 
     fn prepare_impl(
         &mut self,
         width: u32,
         height: u32,
-        buffer_state: BufferState,
+        mut redraw_all: bool,
         paint_jobs: Vec<PaintJob>,
         textures_delta: &egui::TexturesDelta,
         pixels_per_point: f32,
@@ -592,8 +464,9 @@ impl EguiSoftwareRender {
         {
             self.inner.stats = Default::default();
         }
-        // A frame prepared but not drawn, having no damage.
+        // A frame prepared but not drawn. Its changes, if any, are missing from the buffers.
         if let Some(prepared) = self.prepared.take() {
+            redraw_all |= !prepared.damage.is_empty();
             self.inner.free_textures(&prepared.freed_textures);
         }
         assert!(width > 0);
@@ -617,8 +490,7 @@ impl EguiSoftwareRender {
             SoftwareRenderCaching::Tiles => self.tiles.prepare(
                 &self.inner,
                 canvas,
-                buffer_state.index(),
-                buffer_state.is_new_zeroed(),
+                redraw_all,
                 paint_jobs,
                 pixels_per_point,
             ),
@@ -633,31 +505,29 @@ impl EguiSoftwareRender {
         damage
     }
 
-    fn draw_impl(&mut self, buffer_ref: &mut BufferMutRef, redraw: DirtyRect, is_new_zeroed: bool) {
+    fn draw_impl(&mut self, buffer_ref: &mut BufferMutRef, is_new_zeroed: bool) {
         let prepared = self.prepared.take().expect("prepare before draw");
         assert_eq!(
             (buffer_ref.width, buffer_ref.height),
             (prepared.canvas.max_x, prepared.canvas.max_y),
             "the buffer is of the prepared size"
         );
-        if !redraw.is_empty() {
-            match self.inner.caching {
-                SoftwareRenderCaching::Direct => self.inner.render_direct(
-                    buffer_ref,
-                    is_new_zeroed,
-                    core::mem::take(&mut self.direct_jobs),
-                    prepared.pixels_per_point,
-                ),
-                SoftwareRenderCaching::Tiles => {
-                    #[cfg(feature = "raster_stats")]
-                    let start = std::time::Instant::now();
+        match self.inner.caching {
+            SoftwareRenderCaching::Direct => self.inner.render_direct(
+                buffer_ref,
+                is_new_zeroed,
+                core::mem::take(&mut self.direct_jobs),
+                prepared.pixels_per_point,
+            ),
+            SoftwareRenderCaching::Tiles => {
+                #[cfg(feature = "raster_stats")]
+                let start = std::time::Instant::now();
 
-                    self.tiles
-                        .draw(&self.inner, buffer_ref, prepared.canvas, is_new_zeroed);
+                self.tiles
+                    .draw(&self.inner, buffer_ref, prepared.canvas, is_new_zeroed);
 
-                    #[cfg(feature = "raster_stats")]
-                    self.inner.stats.draw_tiles.mark(start);
-                }
+                #[cfg(feature = "raster_stats")]
+                self.inner.stats.draw_tiles.mark(start);
             }
         }
         self.direct_jobs.clear();
@@ -948,18 +818,6 @@ fn simd_level() -> Level {
     Level::baseline()
 }
 
-impl BufferState {
-    /// 0 for the buffer #1
-    const fn index(self) -> usize {
-        match self {
-            BufferState::AlwaysBlit | BufferState::AlwaysBlend => 0,
-            BufferState::Buffer1Zeroed | BufferState::Buffer1Incremental => 0,
-            BufferState::Buffer2Zeroed | BufferState::Buffer2Incremental => 1,
-            BufferState::Buffer3Zeroed | BufferState::Buffer3Incremental => 2,
-        }
-    }
-}
-
 /// A mutable reference to a slice of image buffer data and corresponding image extents.
 #[derive(Debug)]
 pub struct BufferMutRef<'a> {
@@ -1113,7 +971,7 @@ mod tests {
             let mut pixels = vec![[0; 4]; as_usize(width * height)];
             renderer.render(
                 &mut BufferMutRef::new(&mut pixels, width, height),
-                BufferState::Buffer1Zeroed,
+                BufferState::LastFrame,
                 &egui::Context::default(),
                 shapes.into(),
                 &mut Default::default(),
@@ -1145,18 +1003,13 @@ mod tests {
         let ctx = egui::Context::default();
         let mut failures = Vec::new();
         for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
-            for always_blit in [false, true] {
+            for state in [BufferState::LastFrame, BufferState::Unknown] {
                 let new = || EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching);
                 let mut renderer = new();
                 let mut pixels = vec![[0; 4]; as_usize(SIZE * SIZE)];
                 let mut all_textures = egui::TexturesDelta::default();
                 for (i, (shapes, textures)) in frames.iter().enumerate() {
                     all_textures.append(textures.clone());
-                    let state = match (always_blit, i) {
-                        (true, _) => BufferState::AlwaysBlit,
-                        (false, 0) => BufferState::Buffer1Zeroed,
-                        (false, _) => BufferState::Buffer1Incremental,
-                    };
                     renderer.render(
                         &mut BufferMutRef::new(&mut pixels, SIZE, SIZE),
                         state,
@@ -1168,7 +1021,7 @@ mod tests {
                     let mut expected = vec![[0; 4]; as_usize(SIZE * SIZE)];
                     new().render(
                         &mut BufferMutRef::new(&mut expected, SIZE, SIZE),
-                        BufferState::Buffer1Zeroed,
+                        BufferState::LastFrame,
                         &ctx,
                         shapes.clone(),
                         &mut all_textures.clone(),
@@ -1277,10 +1130,10 @@ mod tests {
         assert_cached_frames_match_full_renders("texture", frames);
     }
 
-    /// The internal canvas of `AlwaysBlit` isn't reused after a frame drawn elsewhere, a resize to as many pixels, or
+    /// The internal canvas isn't reused after a frame drawn elsewhere, a resize to as many pixels, or
     /// a cleared cache.
     #[test]
-    fn always_blit_redraws_a_stale_canvas() {
+    fn a_stale_canvas_is_redrawn() {
         let canvas = square(0.0, 0.0, 256.0);
         let ctx = egui::Context::default();
         for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
@@ -1299,16 +1152,65 @@ mod tests {
                 pixels
             };
             let new = || EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching);
-            let expected = |size, x| draw(&mut new(), BufferState::Buffer1Zeroed, size, x);
-            let blit = BufferState::AlwaysBlit;
+            let expected = |size, x| draw(&mut new(), BufferState::LastFrame, size, x);
+            let blit = BufferState::Unknown;
 
             let mut renderer = new();
             draw(&mut renderer, blit, (128, 64), 10.0);
-            draw(&mut renderer, BufferState::Buffer1Zeroed, (128, 64), 80.0);
+            draw(&mut renderer, BufferState::LastFrame, (128, 64), 80.0);
             assert!(draw(&mut renderer, blit, (128, 64), 80.0) == expected((128, 64), 80.0));
             assert!(draw(&mut renderer, blit, (64, 128), 30.0) == expected((64, 128), 30.0));
             renderer.clear_cache();
             assert!(draw(&mut renderer, blit, (64, 128), 5.0) == expected((64, 128), 5.0));
+        }
+    }
+
+    /// A swap chain of two buffers: what one missed is drawn even between the changes of the frame, inside their bounds.
+    #[test]
+    fn missed_pixels_between_the_changes_are_drawn() {
+        const SIZE: u32 = 320;
+        let canvas = square(0.0, 0.0, SIZE as f32);
+        let ctx = egui::Context::default();
+        let (red, blue) = (egui::Color32::RED, egui::Color32::BLUE);
+        // The colors of the center and of two corners
+        let frames = [(red, red), (blue, red), (blue, blue)];
+        for caching in [SoftwareRenderCaching::Tiles, SoftwareRenderCaching::Direct] {
+            let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching);
+            let mut buffers = [(); 2].map(|()| vec![[9; 4]; as_usize(SIZE * SIZE)]);
+            let mut last_damage = DirtyRect::new_empty();
+            for (i, (center, corners)) in frames.into_iter().enumerate() {
+                let shapes =
+                    [(150.0, center), (10.0, corners), (290.0, corners)].map(|(x, color)| {
+                        let rect = square(x, x, 20.0);
+                        clipped(canvas, egui::Shape::rect_filled(rect, 0.0, color))
+                    });
+                let damage = renderer.prepare(
+                    SIZE,
+                    SIZE,
+                    &ctx,
+                    shapes.into(),
+                    &mut Default::default(),
+                    1.0,
+                );
+                let missed = if i < 2 {
+                    DirtyRect {
+                        min_x: 0,
+                        min_y: 0,
+                        max_x: SIZE,
+                        max_y: SIZE,
+                    }
+                } else {
+                    last_damage
+                };
+                let pixels = &mut buffers[i % 2];
+                renderer.draw(&mut BufferMutRef::new(pixels, SIZE, SIZE), missed);
+                last_damage = damage;
+                let at = |x: u32| pixels[as_usize(x + x * SIZE)];
+                assert_eq!(at(160), center.to_array(), "{caching:?}, frame {i}");
+                assert_eq!(at(20), corners.to_array(), "{caching:?}, frame {i}");
+                assert_eq!(at(300), corners.to_array(), "{caching:?}, frame {i}");
+                assert_eq!(at(100), [0; 4], "{caching:?}, frame {i}");
+            }
         }
     }
 
@@ -1360,7 +1262,7 @@ mod tests {
                         .with_convert_tris_to_rects(to_rects)
                         .render(
                             &mut BufferMutRef::new(&mut pixels, SIZE, SIZE),
-                            BufferState::Buffer1Zeroed,
+                            BufferState::LastFrame,
                             &egui::Context::default(),
                             vec![clipped(canvas, mesh.clone().into())],
                             &mut white_font_atlas(),
@@ -1428,7 +1330,7 @@ mod tests {
                 .with_caching(caching)
                 .render(
                     &mut BufferMutRef::new(&mut pixels, 128, 128),
-                    BufferState::Buffer1Zeroed,
+                    BufferState::LastFrame,
                     &egui::Context::default(),
                     vec![translucent(), other.clone(), translucent()],
                     &mut Default::default(),
@@ -1436,95 +1338,5 @@ mod tests {
                 );
             assert_eq!(pixels[30 + 30 * 128], [150, 0, 0, 192], "{caching:?}");
         }
-    }
-
-    #[test]
-    fn ages_up_to_1() {
-        let mut ages = BufferStates::new();
-        if cfg!(any(target_os = "macos", target_os = "android")) {
-            assert_eq!(ages.next(0, 10), BufferState::AlwaysBlit);
-            return;
-        }
-        assert_eq!(ages.next(0, 10), BufferState::Buffer3Zeroed);
-        assert_eq!(ages.next(1, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(1, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(0, 10), BufferState::Buffer2Zeroed);
-        assert_eq!(ages.next(1, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(1, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(0, 10), BufferState::Buffer1Zeroed);
-        assert_eq!(ages.next(1, 10), BufferState::Buffer1Incremental);
-        assert_eq!(ages.next(1, 10), BufferState::Buffer1Incremental);
-        assert_eq!(ages.next(0, 10), BufferState::Buffer3Zeroed);
-        assert_eq!(ages.next(1, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(1, 10), BufferState::Buffer3Incremental);
-    }
-
-    #[test]
-    fn ages_up_to_2() {
-        let mut ages = BufferStates::new();
-        if cfg!(any(target_os = "macos", target_os = "android")) {
-            assert_eq!(ages.next(0, 10), BufferState::AlwaysBlit);
-            return;
-        }
-        assert_eq!(ages.next(0, 10), BufferState::Buffer3Zeroed);
-        assert_eq!(ages.next(0, 10), BufferState::Buffer2Zeroed);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer2Incremental);
-
-        assert_eq!(ages.next(0, 10), BufferState::Buffer1Zeroed);
-        assert_eq!(ages.next(0, 10), BufferState::Buffer3Zeroed);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer1Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer1Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer1Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer3Incremental);
-
-        assert_eq!(ages.next(0, 10), BufferState::Buffer2Zeroed);
-        assert_eq!(ages.next(0, 10), BufferState::Buffer1Zeroed);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer1Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer1Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(2, 10), BufferState::Buffer1Incremental);
-    }
-
-    #[test]
-    fn ages_up_to_3() {
-        let mut ages = BufferStates::new();
-        if cfg!(any(target_os = "macos", target_os = "android")) {
-            assert_eq!(ages.next(0, 10), BufferState::AlwaysBlit);
-            return;
-        }
-        assert_eq!(ages.next(0, 10), BufferState::Buffer3Zeroed);
-        assert_eq!(ages.next(0, 10), BufferState::Buffer2Zeroed);
-        assert_eq!(ages.next(0, 10), BufferState::Buffer1Zeroed);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer1Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer1Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer1Incremental);
-
-        assert_eq!(ages.next(0, 10), BufferState::Buffer3Zeroed);
-        assert_eq!(ages.next(0, 10), BufferState::Buffer2Zeroed);
-        assert_eq!(ages.next(0, 10), BufferState::Buffer1Zeroed);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer1Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer1Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer3Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer2Incremental);
-        assert_eq!(ages.next(3, 10), BufferState::Buffer1Incremental);
     }
 }

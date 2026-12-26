@@ -178,10 +178,9 @@ mod tests {
                     8
                 };
                 for buffering_mode in [
-                    EguiSoftwareTestRenderMode::AlwaysBlit,
-                    EguiSoftwareTestRenderMode::SimpleBuffering,
-                    EguiSoftwareTestRenderMode::DoubleBuffering,
-                    EguiSoftwareTestRenderMode::TripleBuffeing,
+                    EguiSoftwareTestRenderMode::Copy,
+                    EguiSoftwareTestRenderMode::Blend,
+                    EguiSoftwareTestRenderMode::SingleBuffer,
                     EguiSoftwareTestRenderMode::SwapChain,
                 ] {
                     for allow_raster_opt in [false, true] {

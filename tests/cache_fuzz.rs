@@ -7,7 +7,8 @@ use egui::{
     pos2, vec2,
 };
 use egui_software_backend::{
-    BufferMutRef, BufferState, ColorFieldOrder, EguiSoftwareRender, SoftwareRenderCaching,
+    BufferMutRef, BufferState, ColorFieldOrder, DirtyRect, EguiSoftwareRender,
+    SoftwareRenderCaching,
 };
 
 const SEEDS: u32 = 150;
@@ -230,14 +231,36 @@ fn edit(rng: &mut Rng, items: &mut Vec<Item>, textures: &mut [TextureHandle]) ->
     }
 }
 
-const BUFFER_STATES: [[BufferState; 2]; 3] = [
-    [BufferState::Buffer1Zeroed, BufferState::Buffer1Incremental],
-    [BufferState::Buffer2Zeroed, BufferState::Buffer2Incremental],
-    [BufferState::Buffer3Zeroed, BufferState::Buffer3Incremental],
-];
+/// A buffer of a swap chain.
+struct Buffer {
+    pixels: Vec<[u8; 4]>,
+    /// What changed since the last frame drawn in it, before the current one.
+    missed: DirtyRect,
+}
 
-/// Whether the frames are drawn with [`BufferState::AlwaysBlit`], or in one of 3 buffers in any order.
-fn fuzz(caching: SoftwareRenderCaching, always_blit: bool, seed: u32) {
+fn union(a: DirtyRect, b: DirtyRect) -> DirtyRect {
+    match (a.is_empty(), b.is_empty()) {
+        (true, _) => b,
+        (_, true) => a,
+        _ => a.union(b),
+    }
+}
+
+/// How a frame is drawn.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    /// In a new buffer, with this state
+    New(BufferState),
+    /// In the buffer of the frame before, with [`BufferState::LastFrame`]
+    Again,
+    /// In this buffer of the swap chain, with `prepare` and `draw`
+    SwapChain(usize),
+    /// Prepared, but without a buffer to draw it in
+    Skipped,
+}
+
+/// Whether all the frames are drawn with [`BufferState::Unknown`], or each one in a random way.
+fn fuzz(caching: SoftwareRenderCaching, always_copy: bool, seed: u32) {
     // Spread the small seeds, never 0
     let rng = &mut Rng(seed.wrapping_mul(0x9e37_79b9) | 1);
     let pixels_per_point = [1.0, 1.0, 1.25, 1.5][rng.below(4)];
@@ -250,7 +273,20 @@ fn fuzz(caching: SoftwareRenderCaching, always_blit: bool, seed: u32) {
     let mut direct = new(SoftwareRenderCaching::Direct);
 
     let mut size = (200, 160);
-    let mut buffers: [Option<Vec<[u8; 4]>>; 3] = Default::default();
+    // Starting with garbage: every pixel must be drawn.
+    let new_buffers = |(width, height): (u32, u32)| {
+        [[1, 2, 3, 4], [90, 80, 70, 60], [255; 4]].map(|garbage| Buffer {
+            pixels: vec![garbage; (width * height) as usize],
+            missed: DirtyRect {
+                min_x: 0,
+                min_y: 0,
+                max_x: width,
+                max_y: height,
+            },
+        })
+    };
+    let mut buffers = new_buffers(size);
+    let mut last = 0;
     let mut items = Vec::new();
     let mut textures = Vec::new();
     let mut history = Vec::new();
@@ -276,7 +312,7 @@ fn fuzz(caching: SoftwareRenderCaching, always_blit: bool, seed: u32) {
             }
             if rng.one_in(12) {
                 size = (1 + rng.below(200) as u32, 1 + rng.below(160) as u32);
-                buffers = Default::default();
+                buffers = new_buffers(size);
                 edits.push(format!("resize to {size:?}"));
             }
         }
@@ -291,7 +327,7 @@ fn fuzz(caching: SoftwareRenderCaching, always_blit: bool, seed: u32) {
             renderer.clear_cache();
             renderer.render(
                 &mut BufferMutRef::new(&mut pixels, width, height),
-                BufferState::Buffer1Zeroed,
+                BufferState::LastFrame,
                 &ctx,
                 shapes.clone(),
                 &mut delta.clone(),
@@ -302,41 +338,63 @@ fn fuzz(caching: SoftwareRenderCaching, always_blit: bool, seed: u32) {
         let expected = reference(&mut full, &delta);
         let expected_direct = reference(&mut direct, &delta);
 
-        let index = rng.below(3);
-        let (state, mut pixels) = if always_blit {
-            (BufferState::AlwaysBlit, zeroed())
-        } else {
-            match buffers[index].take() {
-                Some(pixels) => (BUFFER_STATES[index][1], pixels),
-                None => (BUFFER_STATES[index][0], zeroed()),
-            }
+        let way = match rng.below(12) {
+            _ if always_copy => Way::New(BufferState::Unknown),
+            0 => Way::New(BufferState::Unknown),
+            1 => Way::New(BufferState::Blend),
+            2 => Way::Skipped,
+            3..=6 => Way::Again,
+            _ => Way::SwapChain(rng.below(3)),
         };
-        let buffer = &mut BufferMutRef::new(&mut pixels, width, height);
-        let split = !always_blit && rng.one_in(2);
-        if split {
-            let damage = renderer.prepare(
+        history.push(format!("frame {frame}, {way:?}: {edits:?}"));
+        let mut render = |pixels: &mut Vec<[u8; 4]>, state| {
+            renderer.render(
+                &mut BufferMutRef::new(pixels, width, height),
+                state,
+                &ctx,
+                shapes.clone(),
+                &mut delta,
+                pixels_per_point,
+            )
+        };
+        let mut new_pixels = zeroed();
+        let damage = match way {
+            Way::New(state) => {
+                if state == BufferState::Unknown {
+                    new_pixels.fill([9; 4]);
+                }
+                render(&mut new_pixels, state)
+            }
+            Way::Again => render(&mut buffers[last].pixels, BufferState::LastFrame),
+            Way::SwapChain(_) | Way::Skipped => renderer.prepare(
                 width,
                 height,
-                state,
                 &ctx,
                 shapes.clone(),
                 &mut delta,
                 pixels_per_point,
-            );
-            renderer.draw(buffer, damage);
-        } else {
-            renderer.render(
-                buffer,
-                state,
-                &ctx,
-                shapes.clone(),
-                &mut delta,
-                pixels_per_point,
-            );
+            ),
+        };
+        if let Way::Skipped = way {
+            continue;
         }
-        history.push(format!(
-            "frame {frame}, {state:?}, split {split}: {edits:?}"
-        ));
+        if let Way::SwapChain(index) = way {
+            let buffer = &mut buffers[index];
+            renderer.draw(
+                &mut BufferMutRef::new(&mut buffer.pixels, width, height),
+                buffer.missed,
+            );
+            last = index;
+        }
+        for buffer in &mut buffers {
+            buffer.missed = union(buffer.missed, damage);
+        }
+        let pixels = if let Way::New(_) = way {
+            &new_pixels
+        } else {
+            buffers[last].missed = DirtyRect::new_empty();
+            &buffers[last].pixels
+        };
 
         // Rounding errors only: the interpolation of the colors starts at the redrawn pixels, 1 level for each of the
         // primitives on a pixel.
@@ -356,7 +414,6 @@ fn fuzz(caching: SoftwareRenderCaching, always_blit: bool, seed: u32) {
                 );
             }
         }
-        buffers[index] = Some(pixels);
     }
 }
 
@@ -391,7 +448,7 @@ fn switching_modes_keeps_the_textures() {
         let mut pixels = vec![[0; 4]; (SIZE[0] * SIZE[1]) as usize];
         renderer.render(
             &mut BufferMutRef::new(&mut pixels, SIZE[0], SIZE[1]),
-            BufferState::Buffer1Zeroed,
+            BufferState::Unknown,
             &ctx,
             output.shapes.clone(),
             &mut output.textures_delta.clone(),

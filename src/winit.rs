@@ -1,9 +1,6 @@
 #[cfg(feature = "raster_stats")]
 use crate::stats::RenderStats;
-use crate::{
-    BufferMutRef, BufferState, ColorFieldOrder, DirtyRect, EguiSoftwareRender,
-    SoftwareRenderCaching,
-};
+use crate::{BufferMutRef, ColorFieldOrder, DirtyRect, EguiSoftwareRender, SoftwareRenderCaching};
 use egui::{
     Color32, ColorImage, Context, CursorGrab, IconData, Pos2, ScreenshotCallback, SystemTheme,
     Vec2, ViewportBuilder, ViewportCommand, WindowLevel, X11WindowType,
@@ -142,8 +139,6 @@ struct RunningEguiAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiA
     /////////////////// END OF DANGER ZONE//////////////////////////////////////
     config: SoftwareBackendAppConfiguration,
     last_frame_time: Option<Duration>,
-    /// The size of the last frame, which redraws everything when it changes.
-    surface_size: Option<(u32, u32)>,
     renderer: EguiSoftwareRender,
     egui_app_factory: EguiAppFactory,
     egui_app: EguiApp,
@@ -251,7 +246,6 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             egui_context: self.egui_context,
             egui_app_factory: self.egui_app_factory,
             window: self.window,
-            surface_size: None,
             surface,
             opaque: alpha == pixel_surface::Alpha::Opaque,
             screenshots: Vec::new(),
@@ -445,7 +439,9 @@ impl<EguiApp: App, InitSurface: FnMut(Context) -> EguiApp> ApplicationHandler<Us
 impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
     RunningEguiAppState<EguiApp, EguiAppFactory>
 {
-    pub(crate) fn suspend(self) -> WindowInitializedAppState<EguiApp, EguiAppFactory> {
+    pub(crate) fn suspend(mut self) -> WindowInitializedAppState<EguiApp, EguiAppFactory> {
+        // The next surface starts without the last frame.
+        self.renderer.clear_cache();
         WindowInitializedAppState {
             config: self.config,
             renderer: self.renderer,
@@ -460,9 +456,6 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 
     /// There is no buffer to draw the prepared frame in, for a hidden window for example: draw another one later.
     fn skip_frame(&mut self, screenshots: Vec<ScreenshotCallback>) {
-        // The renderer counts this frame as drawn: start again from an empty buffer.
-        self.surface.invalidate();
-        self.surface_size = None;
         self.screenshots.splice(0..0, screenshots);
         let retry_at = Instant::now() + RETRY_DELAY;
         self.repaint_at = Some(self.repaint_at.map_or(retry_at, |at| at.min(retry_at)));
@@ -743,17 +736,10 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     .handle_platform_output(self.window.deref(), full_output.platform_output);
 
                 let (width, height) = (width.get(), height.get());
-                let buffer_state = if self.surface_size == Some((width, height)) {
-                    BufferState::Buffer1Incremental
-                } else {
-                    self.surface_size = Some((width, height));
-                    BufferState::Buffer1Zeroed
-                };
                 // The damage of the frame, first: without any there is no need for a buffer.
                 let mut damage = self.renderer.prepare(
                     width,
                     height,
-                    buffer_state,
                     &self.egui_context,
                     full_output.shapes,
                     &mut full_output.textures_delta,
@@ -787,8 +773,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                         self.skip_frame(screenshots);
                         return Ok(());
                     };
-                    // The damage, and what changed since this buffer was last shown.
-                    let redraw = frame.redraw(damage).bounds();
+                    // What changed since this buffer was last shown, before this frame.
+                    let missed = frame.missed().bounds();
                     let stride = frame.stride();
                     self.renderer.draw(
                         &mut BufferMutRef::with_stride(
@@ -798,10 +784,10 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                             stride,
                         ),
                         DirtyRect {
-                            min_x: redraw.x,
-                            min_y: redraw.y,
-                            max_x: redraw.right(),
-                            max_y: redraw.bottom(),
+                            min_x: missed.x,
+                            min_y: missed.y,
+                            max_x: missed.right(),
+                            max_y: missed.bottom(),
                         },
                     );
 

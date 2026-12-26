@@ -33,34 +33,28 @@ struct Command {
     item: JobItem,
 }
 
-/// The tiles of the last frame drawn in a buffer.
-#[derive(Default)]
-struct BufferTiles {
-    /// The size of the buffer, in pixels
-    size: [u32; 2],
-    hashes: Vec<u64>,
-}
-
 #[derive(Default)]
 pub(crate) struct TileRender {
     commands: Vec<Command>,
-    buffers: [BufferTiles; 3],
-    /// Those of the frame being prepared
+    /// The size of the last frame, in pixels
+    size: [u32; 2],
+    /// The hash of each of its tiles, row by row
     hashes: Vec<u64>,
+    /// Those of the frame before
+    last_hashes: Vec<u64>,
     /// The tiles to draw, row by row
     dirty: Vec<bool>,
     tiles_wide: u32,
 }
 
 impl TileRender {
-    /// Takes the commands of the frame, and returns the bounds of the tiles that changed since the last frame of this
-    /// buffer: all of them for a zeroed one.
+    /// Takes the commands of the frame, and returns the bounds of the tiles that changed since the last frame: all of
+    /// them with `redraw_all`.
     pub fn prepare(
         &mut self,
         inner: &EguiSoftwareRenderInner,
         canvas: DirtyRect,
-        buffer_index: usize,
-        is_new_zeroed: bool,
+        redraw_all: bool,
         paint_jobs: Vec<PaintJob>,
         pixels_per_point: f32,
     ) -> DirtyRect {
@@ -69,6 +63,7 @@ impl TileRender {
 
         self.tiles_wide = canvas.max_x.div_ceil(TILE_SIZE);
         let tiles_tall = canvas.max_y.div_ceil(TILE_SIZE);
+        core::mem::swap(&mut self.hashes, &mut self.last_hashes);
         self.hashes.clear();
         self.hashes
             .resize(as_usize(self.tiles_wide * tiles_tall), 0);
@@ -111,17 +106,19 @@ impl TileRender {
             }
         }
 
-        let buffer = &mut self.buffers[buffer_index];
         let size = [canvas.max_x, canvas.max_y];
         self.dirty.clear();
-        if is_new_zeroed || buffer.size != size {
+        if redraw_all || self.size != size {
             self.dirty.resize(self.hashes.len(), true);
         } else {
-            let changed = self.hashes.iter().zip(&buffer.hashes).map(|(a, b)| a != b);
+            let changed = self
+                .hashes
+                .iter()
+                .zip(&self.last_hashes)
+                .map(|(a, b)| a != b);
             self.dirty.extend(changed);
         }
-        buffer.size = size;
-        buffer.hashes.clone_from(&self.hashes);
+        self.size = size;
 
         let damage = self
             .dirty_rects(canvas)
