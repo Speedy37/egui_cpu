@@ -338,6 +338,8 @@ pub struct EguiSoftwareRender {
     dirtycached_primitives: HashMap<u32, MeshCachedPrimitive>,
     /// Internal single buffering for [`BufferState::AlwaysBlit`] or [`BufferState::AlwaysBlend`]
     canvas: Vec<[u8; 4]>,
+    /// The size of `canvas`, `None` when it isn't the last frame drawn: the next one redraws all of it.
+    canvas_size: Option<[u32; 2]>,
     /// The paint jobs of [`SoftwareRenderCaching::Direct`], between `prepare` and `draw`.
     direct_jobs: Vec<PaintJob>,
     prepared: Option<Prepared>,
@@ -358,6 +360,7 @@ impl EguiSoftwareRender {
             tiledcached_primitives: Default::default(),
             dirtycached_primitives: Default::default(),
             canvas: Vec::new(),
+            canvas_size: None,
             direct_jobs: Vec::new(),
             prepared: None,
             #[cfg(feature = "vello_cpu")]
@@ -432,6 +435,8 @@ impl EguiSoftwareRender {
     pub fn clear_cache(&mut self) {
         self.tiledcached_primitives = Default::default();
         self.dirtycached_primitives = Default::default();
+        self.canvas = Vec::new();
+        self.canvas_size = None;
         self.inner.dirty_tiles = Default::default();
         self.inner.dirty_rects = Default::default();
     }
@@ -505,14 +510,20 @@ impl EguiSoftwareRender {
             buffer_state,
             BufferState::AlwaysBlend | BufferState::AlwaysBlit
         );
+        // Taken: the canvas isn't the last frame anymore if this one is drawn in `buffer_ref`
+        let canvas_size = self.canvas_size.take();
+        // The state of the buffer drawn in: the internal canvas keeps the last frame
+        let mut render_state = buffer_state;
         let mut internal_canvas = use_internal_buffer.then(|| {
-            let len = as_usize(buffer_ref.width * buffer_ref.height);
+            let size = [buffer_ref.width, buffer_ref.height];
             let mut canvas = core::mem::take(&mut self.canvas);
             //^ take the canvas so we can satisfy borrow checker without another struct
-            let redraw_everything_this_frame = canvas.len() != len;
-            if redraw_everything_this_frame {
+            if canvas_size == Some(size) {
+                render_state = BufferState::Buffer1Incremental;
+            } else {
+                render_state = BufferState::Buffer1Zeroed;
                 canvas.clear();
-                canvas.resize(len, [0; 4]);
+                canvas.resize(as_usize(size[0] * size[1]), [0; 4]);
                 // ^ data is now cleared in a single memset call
             }
             canvas
@@ -532,15 +543,15 @@ impl EguiSoftwareRender {
             ..*buffer_ref
         };
 
-        let dirty_rect = self.prepare_impl(
+        let mut dirty_rect = self.prepare_impl(
             render_buffer.width,
             render_buffer.height,
-            buffer_state,
+            render_state,
             paint_jobs,
             textures_delta,
             pixels_per_point,
         );
-        self.draw_impl(render_buffer, dirty_rect, buffer_state.is_new_zeroed());
+        self.draw_impl(render_buffer, dirty_rect, render_state.is_new_zeroed());
 
         if let Some(canvas) = internal_canvas {
             let width = as_usize(buffer_ref.width);
@@ -563,6 +574,14 @@ impl EguiSoftwareRender {
 
             self.canvas = canvas;
             //^ give the canvas back
+            self.canvas_size = Some([buffer_ref.width, buffer_ref.height]);
+            // All of `buffer_ref` is written, not only what changed in the canvas
+            dirty_rect = DirtyRect {
+                min_x: 0,
+                min_y: 0,
+                max_x: buffer_ref.width,
+                max_y: buffer_ref.height,
+            };
         }
 
         dirty_rect
@@ -599,6 +618,7 @@ impl EguiSoftwareRender {
             ),
             "prepare draws in the given buffer, without the internal one"
         );
+        self.canvas_size = None;
         #[cfg(feature = "vello_cpu")]
         if self.inner.caching == SoftwareRenderCaching::VelloCpu {
             let order = self.inner.output_field_order;
@@ -2123,6 +2143,7 @@ fn draw_rect_border_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     /// Windows minimizes a window to an empty one, drawn as a single pixel, while egui keeps the layout of the size
     /// before: the same primitives, in fewer tiles.
@@ -2175,6 +2196,131 @@ mod tests {
             frame(&mut renderer, (1, 1), blue);
             let expected = frame(&mut new().with_caching(caching), SIZE, blue);
             assert!(frame(&mut renderer, SIZE, blue) == expected);
+        }
+    }
+
+    /// Each frame drawn with the cache of the frames before it is the one a new renderer draws.
+    fn assert_cached_frames_match_full_renders(
+        name: &str,
+        mut frames: [(Vec<egui::epaint::ClippedShape>, egui::TexturesDelta); 3],
+    ) {
+        const SIZE: u32 = 256;
+        let ctx = egui::Context::default();
+        let mut failures = Vec::new();
+        for caching in [
+            SoftwareRenderCaching::BlendTiled,
+            SoftwareRenderCaching::MeshTiled,
+            SoftwareRenderCaching::Mesh,
+            SoftwareRenderCaching::Direct,
+        ] {
+            for always_blit in [false, true] {
+                let new = || EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching);
+                let mut renderer = new();
+                let mut pixels = vec![[0; 4]; as_usize(SIZE * SIZE)];
+                let mut all_textures = egui::TexturesDelta::default();
+                for (i, (shapes, textures)) in frames.iter().enumerate() {
+                    all_textures.append(textures.clone());
+                    let state = match (always_blit, i) {
+                        (true, _) => BufferState::AlwaysBlit,
+                        (false, 0) => BufferState::Buffer1Zeroed,
+                        (false, _) => BufferState::Buffer1Incremental,
+                    };
+                    renderer.render(
+                        &mut BufferMutRef::new(&mut pixels, SIZE, SIZE),
+                        state,
+                        &ctx,
+                        shapes.clone(),
+                        &mut textures.clone(),
+                        1.0,
+                    );
+                    let mut expected = vec![[0; 4]; as_usize(SIZE * SIZE)];
+                    new().render(
+                        &mut BufferMutRef::new(&mut expected, SIZE, SIZE),
+                        BufferState::Buffer1Zeroed,
+                        &ctx,
+                        shapes.clone(),
+                        &mut all_textures.clone(),
+                        1.0,
+                    );
+                    let differ = pixels.iter().zip(&expected).filter(|(a, b)| a != b).count();
+                    if differ != 0 {
+                        failures.push(format!(
+                            "{name}, {caching:?}, {state:?}, frame {i}: {differ} pixels"
+                        ));
+                    }
+                }
+                all_textures.clear();
+            }
+        }
+        // As egui requires before dropping them
+        for (_, textures) in &mut frames {
+            textures.clear();
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    fn square(x: f32, y: f32, size: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(x, y), egui::Vec2::splat(size))
+    }
+
+    fn clipped(clip_rect: egui::Rect, shape: egui::Shape) -> egui::epaint::ClippedShape {
+        egui::epaint::ClippedShape {
+            clip_rect,
+            shape,
+            transform_after_tessellation: Default::default(),
+        }
+    }
+
+    #[test]
+    fn cache_sees_moved_squares() {
+        let canvas = square(0.0, 0.0, 256.0);
+        let frames = |step: egui::Vec2| {
+            [0.0, 1.0, 2.0].map(|i| {
+                let rect = square(10.0, 10.0, 40.0).translate(step * i);
+                let shape = egui::Shape::rect_filled(rect, 0.0, egui::Color32::RED);
+                (vec![clipped(canvas, shape)], Default::default())
+            })
+        };
+        assert_cached_frames_match_full_renders("horizontal", frames(vec2(20.0, 0.0)));
+    }
+
+    /// The internal canvas of `AlwaysBlit` isn't reused after a frame drawn elsewhere, a resize to as many pixels, or
+    /// a cleared cache.
+    #[test]
+    fn always_blit_redraws_a_stale_canvas() {
+        let canvas = square(0.0, 0.0, 256.0);
+        let ctx = egui::Context::default();
+        for caching in [
+            SoftwareRenderCaching::BlendTiled,
+            SoftwareRenderCaching::MeshTiled,
+            SoftwareRenderCaching::Mesh,
+            SoftwareRenderCaching::Direct,
+        ] {
+            let draw = |renderer: &mut EguiSoftwareRender, state, (width, height), x| {
+                let shape =
+                    egui::Shape::rect_filled(square(x, 10.0, 20.0), 0.0, egui::Color32::RED);
+                let mut pixels = vec![[0; 4]; as_usize(width * height)];
+                renderer.render(
+                    &mut BufferMutRef::new(&mut pixels, width, height),
+                    state,
+                    &ctx,
+                    vec![clipped(canvas, shape)],
+                    &mut Default::default(),
+                    1.0,
+                );
+                pixels
+            };
+            let new = || EguiSoftwareRender::new(ColorFieldOrder::Rgba).with_caching(caching);
+            let expected = |size, x| draw(&mut new(), BufferState::Buffer1Zeroed, size, x);
+            let blit = BufferState::AlwaysBlit;
+
+            let mut renderer = new();
+            draw(&mut renderer, blit, (128, 64), 10.0);
+            draw(&mut renderer, BufferState::Buffer1Zeroed, (128, 64), 80.0);
+            assert!(draw(&mut renderer, blit, (128, 64), 80.0) == expected((128, 64), 80.0));
+            assert!(draw(&mut renderer, blit, (64, 128), 30.0) == expected((64, 128), 30.0));
+            renderer.clear_cache();
+            assert!(draw(&mut renderer, blit, (64, 128), 5.0) == expected((64, 128), 5.0));
         }
     }
 
