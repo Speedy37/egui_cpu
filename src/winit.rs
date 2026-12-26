@@ -5,8 +5,8 @@ use crate::{
     SoftwareRenderCaching,
 };
 use egui::{
-    Context, CursorGrab, IconData, Pos2, SystemTheme, Vec2, ViewportBuilder, ViewportCommand,
-    WindowLevel, X11WindowType,
+    Color32, ColorImage, Context, CursorGrab, IconData, Pos2, ScreenshotCallback, SystemTheme,
+    Vec2, ViewportBuilder, ViewportCommand, WindowLevel, X11WindowType,
 };
 use std::boxed::Box;
 use std::error::Error;
@@ -150,6 +150,10 @@ struct RunningEguiAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiA
     fullscreen: bool,
     visible: bool,
     input_events: Vec<egui::Event>,
+    /// Whether the alpha of the window is ignored
+    opaque: bool,
+    /// To complete with the next frame
+    screenshots: Vec<ScreenshotCallback>,
     /// When to redraw if nothing does before.
     repaint_at: Option<Instant>,
 }
@@ -206,7 +210,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
     pub(crate) fn create_surface(
         mut self,
     ) -> Result<RunningEguiAppState<EguiApp, EguiAppFactory>, SoftwareBackendAppError> {
-        let alpha = if self.config.viewport_builder.transparent.unwrap_or(false) {
+        let mut alpha = if self.config.viewport_builder.transparent.unwrap_or(false) {
             pixel_surface::Alpha::Premultiplied
         } else {
             pixel_surface::Alpha::Opaque
@@ -214,7 +218,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         let surface = match pixel_surface::Surface::new(self.window.clone(), alpha) {
             // The window can't be transparent, a X11 one without a 32 bits visual for example.
             Err(pixel_surface::Error::UnsupportedAlpha) => {
-                pixel_surface::Surface::new(self.window.clone(), pixel_surface::Alpha::Opaque)
+                alpha = pixel_surface::Alpha::Opaque;
+                pixel_surface::Surface::new(self.window.clone(), alpha)
             }
             surface => surface,
         }
@@ -248,6 +253,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             window: self.window,
             surface_size: None,
             surface,
+            opaque: alpha == pixel_surface::Alpha::Opaque,
+            screenshots: Vec::new(),
             egui_winit,
             egui_app,
             fullscreen,
@@ -492,6 +499,9 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     .extend_from_slice(self.input_events.as_slice());
                 self.input_events.clear();
 
+                // Those asked for by the previous frames, this one asking for the next one.
+                let screenshots = mem::take(&mut self.screenshots);
+
                 let mut full_output = self.egui_context.run_pass(raw_input, |ctx| {
                     self.egui_app.update(
                         ctx,
@@ -678,8 +688,8 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                                 ViewportCommand::MousePassthrough(_) => {
                                     //UNSUPPORTED
                                 }
-                                ViewportCommand::Screenshot(_) => {
-                                    //UNSUPPORTED (YET)
+                                ViewportCommand::Screenshot(callback) => {
+                                    self.screenshots.push(callback.clone());
                                 }
                                 ViewportCommand::BeginResize(_) => {
                                     //UNSUPPORTED
@@ -730,7 +740,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     BufferState::Buffer1Zeroed
                 };
                 // The damage of the frame, without the buffer which some platforms only hand out knowing it.
-                let damage = self.renderer.prepare(
+                let mut damage = self.renderer.prepare(
                     width,
                     height,
                     buffer_state,
@@ -739,6 +749,16 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     &mut full_output.textures_delta,
                     full_output.pixels_per_point,
                 );
+
+                if !screenshots.is_empty() {
+                    // Even without any change there must be a buffer to read, with all its pixels.
+                    damage = DirtyRect {
+                        min_x: 0,
+                        min_y: 0,
+                        max_x: width,
+                        max_y: height,
+                    };
+                }
 
                 if !damage.is_empty() {
                     let damage = pixel_surface::Rect::new(
@@ -768,6 +788,16 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                         },
                     );
 
+                    let image = (!screenshots.is_empty()).then(|| {
+                        let size = [width as usize, height as usize];
+                        Arc::new(screenshot(
+                            frame.pixels(),
+                            size,
+                            stride as usize,
+                            self.opaque,
+                        ))
+                    });
+
                     #[cfg(feature = "raster_stats")]
                     let present_start = std::time::Instant::now();
                     frame
@@ -778,6 +808,12 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
                     #[cfg(feature = "raster_stats")]
                     {
                         self.renderer.stats().winit_present.mark(present_start);
+                    }
+
+                    if let Some(image) = image {
+                        for callback in screenshots {
+                            callback.complete(image.clone());
+                        }
                     }
                 }
 
@@ -1154,6 +1190,29 @@ const NATIVE_FORMAT: (ColorFieldOrder, pixel_surface::Format) =
 const NATIVE_FORMAT: (ColorFieldOrder, pixel_surface::Format) =
     (ColorFieldOrder::Rgba, pixel_surface::Format::Rgba8);
 
+/// Copies the pixels of a window buffer, in the native format and `stride` pixels from a row to the next.
+fn screenshot(
+    pixels: &[u32],
+    [width, height]: [usize; 2],
+    stride: usize,
+    opaque: bool,
+) -> ColorImage {
+    let color = |pixel: &u32| {
+        let [r, g, b, a] = match (NATIVE_FORMAT.0, pixel.to_ne_bytes()) {
+            (ColorFieldOrder::Rgba, rgba) => rgba,
+            (ColorFieldOrder::Bgra, [b, g, r, a]) => [r, g, b, a],
+        };
+        // The alpha of an opaque window is ignored when it is shown.
+        Color32::from_rgba_premultiplied(r, g, b, if opaque { 255 } else { a })
+    };
+    let pixels = pixels
+        .chunks(stride)
+        .take(height)
+        .flat_map(|row| row[..width].iter().map(color))
+        .collect();
+    ColorImage::new([width, height], pixels)
+}
+
 /// Starts the app.
 pub fn run_app_with_software_backend<T: App>(
     settings: SoftwareBackendAppConfiguration,
@@ -1208,4 +1267,32 @@ pub fn run_app_with_software_backend<T: App>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_skips_the_padding_and_reads_the_native_format() {
+        let native = |[r, g, b, a]: [u8; 4]| {
+            u32::from_ne_bytes(match NATIVE_FORMAT.0 {
+                ColorFieldOrder::Rgba => [r, g, b, a],
+                ColorFieldOrder::Bgra => [b, g, r, a],
+            })
+        };
+        let colors = [[1, 2, 3, 4], [10, 20, 30, 255], [0; 4], [5, 6, 7, 8]];
+        let [a, b, c, d] = colors.map(native);
+        // The last row ends without padding
+        let pixels = [a, b, u32::MAX, c, d];
+
+        for opaque in [false, true] {
+            let image = screenshot(&pixels, [2, 2], 3, opaque);
+            assert_eq!(image.resolution(), [2, 2]);
+            let expected = colors.map(|[r, g, b, a]| {
+                Color32::from_rgba_premultiplied(r, g, b, if opaque { 255 } else { a })
+            });
+            assert_eq!(image.pixels(), expected);
+        }
+    }
 }
