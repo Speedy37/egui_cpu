@@ -6,7 +6,7 @@ use egui_software_backend::{
 };
 use pixel_surface::{Alpha, Rect, Surface};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::event::{Event, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::Window;
@@ -20,6 +20,8 @@ mod winit_app;
 enum CachingArg {
     Tiles,
     Direct,
+    #[cfg(feature = "vello_cpu")]
+    VelloCpu,
 }
 
 #[derive(FromArgs)]
@@ -35,9 +37,62 @@ struct Args {
     #[argh(switch)]
     no_rect: bool,
 
-    /// select the caching mode, defaults to Tiles
+    /// select the caching mode it starts with, defaults to Tiles
     #[argh(option)]
     caching: Option<CachingArg>,
+}
+
+/// The modes to choose from while it runs.
+const MODES: &[SoftwareRenderCaching] = &[
+    SoftwareRenderCaching::Tiles,
+    SoftwareRenderCaching::Direct,
+    #[cfg(feature = "vello_cpu")]
+    SoftwareRenderCaching::VelloCpu,
+];
+
+/// The window to change the mode and see what it costs.
+struct Controls {
+    caching: SoftwareRenderCaching,
+    continuous: bool,
+    /// Of the frames since the last update of `text`: the time to draw them, in seconds, and the part of the window
+    /// that changed
+    frames: Vec<(f32, f32)>,
+    text: String,
+    updated_at: Instant,
+}
+
+impl Controls {
+    fn ui(&mut self, ctx: &egui::Context) {
+        egui::Window::new("Renderer")
+            .default_pos([20.0, 60.0])
+            .resizable(false)
+            .show(ctx, |ui| {
+                for &mode in MODES {
+                    ui.radio_value(&mut self.caching, mode, format!("{mode:?}"));
+                }
+                ui.checkbox(&mut self.continuous, "Redraw continuously");
+                ui.label(&self.text);
+            });
+    }
+
+    /// Updates the text a few times per second, to be readable and to not measure mostly itself.
+    fn add_frame(&mut self, secs: f32, changed: f32) {
+        self.frames.push((secs, changed));
+        if self.updated_at.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        let count = self.frames.len() as f32;
+        let (secs, changed) = self
+            .frames
+            .drain(..)
+            .fold((0.0, 0.0), |sum, frame| (sum.0 + frame.0, sum.1 + frame.1));
+        self.text = format!(
+            "Draw {:.2} ms, {:.0}% changed",
+            1000.0 * secs / count,
+            100.0 * changed / count
+        );
+        self.updated_at = Instant::now();
+    }
 }
 
 struct AppState {
@@ -56,6 +111,8 @@ fn main() {
     let caching = match args.caching {
         Some(CachingArg::Tiles) | None => SoftwareRenderCaching::Tiles,
         Some(CachingArg::Direct) => SoftwareRenderCaching::Direct,
+        #[cfg(feature = "vello_cpu")]
+        Some(CachingArg::VelloCpu) => SoftwareRenderCaching::VelloCpu,
     };
     let color_order = if cfg!(target_os = "android") {
         ColorFieldOrder::Rgba
@@ -69,8 +126,13 @@ fn main() {
 
     let event_loop: EventLoop<()> = EventLoop::new().unwrap();
 
-    let mut frame_times = Vec::new();
-    let mut last_frame_time = Instant::now();
+    let mut controls = Controls {
+        caching,
+        continuous: false,
+        frames: Vec::new(),
+        text: String::new(),
+        updated_at: Instant::now(),
+    };
 
     let mut app = WinitApp::new(
         |elwt: &ActiveEventLoop| {
@@ -150,11 +212,18 @@ fn main() {
                             });
                         });
 
+                        controls.ui(ctx);
+
                         #[cfg(feature = "raster_stats")]
                         egui::Window::new("Stats").show(ctx, |ui| {
                             egui_software_render.display_stats(ui);
                         });
                     });
+
+                    if controls.caching != egui_software_render.caching() {
+                        egui_software_render.set_caching(controls.caching);
+                        controls.frames.clear();
+                    }
 
                     let buffer_state = if app.size == Some((width, height)) {
                         BufferState::Buffer1Incremental
@@ -162,7 +231,8 @@ fn main() {
                         app.size = Some((width, height));
                         BufferState::Buffer1Zeroed
                     };
-                    // The damage must be known to get a buffer.
+                    // First: without any damage there is no need for a buffer.
+                    let start = Instant::now();
                     let damage = egui_software_render.prepare(
                         width,
                         height,
@@ -172,6 +242,9 @@ fn main() {
                         &mut full_output.textures_delta,
                         full_output.pixels_per_point,
                     );
+                    let mut draw_time = start.elapsed();
+                    let changed = damage.width() as f32 * damage.height() as f32
+                        / (width as f32 * height as f32);
                     if !damage.is_empty() {
                         let damage =
                             Rect::new(damage.min_x, damage.min_y, damage.width(), damage.height());
@@ -185,6 +258,7 @@ fn main() {
                         };
                         let redraw = frame.redraw(damage).bounds();
                         let stride = frame.stride();
+                        let start = Instant::now();
                         egui_software_render.draw(
                             &mut BufferMutRef::with_stride(
                                 zerocopy::transmute_mut!(frame.pixels_mut()),
@@ -199,19 +273,20 @@ fn main() {
                                 max_y: redraw.bottom(),
                             },
                         );
+                        draw_time += start.elapsed();
                         frame.present(damage).unwrap();
                     }
 
-                    let now = Instant::now();
-                    if frame_times.len() < 100 {
-                        frame_times.push(now.duration_since(last_frame_time).as_secs_f32());
-                    } else {
-                        let avg =
-                            (frame_times.iter().sum::<f32>() / frame_times.len() as f32) * 1000.0;
-                        window.set_title(&format!("Frame Time {avg:.2}ms - {caching:?}"));
-                        frame_times.clear();
+                    controls.add_frame(draw_time.as_secs_f32(), changed);
+
+                    // At once for an animation. The later repaints wait for the next event.
+                    let animated = full_output
+                        .viewport_output
+                        .values()
+                        .any(|viewport| viewport.repaint_delay.is_zero());
+                    if controls.continuous || animated {
+                        window.request_redraw();
                     }
-                    last_frame_time = now;
                 }
 
                 WindowEvent::CloseRequested => {
