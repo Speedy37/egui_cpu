@@ -80,7 +80,7 @@ use std::sync::Arc;
 
 use alloc::{borrow::Cow, vec, vec::Vec};
 
-use ahash::HashMap;
+use ahash::{HashMap, HashSet};
 use egui::{Vec2, vec2};
 #[cfg(feature = "rayon")]
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
@@ -960,7 +960,7 @@ impl EguiSoftwareRenderInner {
             .values()
             .filter(|c| c.seen_this_frame.is_true(buffer_state_flag))
             .collect::<Vec<_>>();
-        sorted_prim_cache.sort_unstable_by_key(|prim| prim.z_order);
+        sorted_prim_cache.sort_unstable_by_key(|prim| prim.z_order(buffer_state_flag));
         f_render(
             self,
             &sorted_prim_cache,
@@ -1131,24 +1131,10 @@ impl EguiSoftwareRenderInner {
         prim
     }
 
-    fn prim_prepare_update<F, P>(
-        &self,
-        cached_primitives: &HashMap<u64, P>,
-        buffer_state_flag: BufferStateFlag,
-        pixels_per_point: f32,
-        prim_idx: u32,
-        paint_job: PaintJob,
-        f: F,
-    ) -> CacheUpdate<P>
-    where
-        F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, PaintJob) -> P + Sync + Send,
-        P: DerefMut<Target = CacheReuse> + Sync + Send,
-    {
+    /// Scale a paint job to pixels and hash it: None if there is nothing to draw.
+    fn hash_prim(&self, pixels_per_point: f32, paint_job: PaintJob) -> Option<HashedPrimitive> {
         let (clip_rect, mesh_min, mesh_max, px_mesh) =
-            match self.prim_prepare_px_mesh(pixels_per_point, paint_job) {
-                Some(x) => x,
-                None => return CacheUpdate::None,
-            };
+            self.prim_prepare_px_mesh(pixels_per_point, paint_job)?;
 
         let cropped_min = mesh_min.max(clip_rect.min.to_vec2());
         let cropped_max = mesh_max.min(clip_rect.max.to_vec2());
@@ -1234,6 +1220,34 @@ impl EguiSoftwareRenderInner {
             hasher.finalize()
         };
 
+        Some(HashedPrimitive {
+            hash,
+            clip_rect,
+            cropped_min,
+            cropped_max,
+            px_mesh,
+        })
+    }
+
+    fn prim_prepare_update<F, P>(
+        &self,
+        cached_primitives: &HashMap<u64, P>,
+        buffer_state_flag: BufferStateFlag,
+        hashed: HashedPrimitive,
+        f: F,
+    ) -> CacheUpdate<P>
+    where
+        F: Fn(&Self, CacheReuse, Vec2, Vec2, egui::Rect, PaintJob) -> P + Sync + Send,
+        P: DerefMut<Target = CacheReuse> + Sync + Send,
+    {
+        let HashedPrimitive {
+            hash,
+            clip_rect,
+            cropped_min,
+            cropped_max,
+            px_mesh,
+        } = hashed;
+
         // Snap to whole pixels: start at floor(min) and end where the rasterizer clip rounds max to (+0.5).
         let rect = DirtyRect {
             min_x: cropped_min.x as u32,
@@ -1246,7 +1260,7 @@ impl EguiSoftwareRenderInner {
 
         if let Some(cached) = cached_primitives.get(&hash) {
             let prim = CacheReuse {
-                z_order: prim_idx,
+                z_orders: cached.z_orders,
                 rect,
                 seen_this_frame: cached.seen_this_frame.marked(buffer_state_flag),
                 seen_this_or_last_frame: cached.seen_this_or_last_frame.marked(buffer_state_flag),
@@ -1270,7 +1284,7 @@ impl EguiSoftwareRenderInner {
             }
 
             let prim = CacheReuse {
-                z_order: prim_idx,
+                z_orders: [0; 3],
                 rect,
                 seen_this_frame: BufferFlags::new().marked(buffer_state_flag),
                 seen_this_or_last_frame: BufferFlags::new().marked(buffer_state_flag),
@@ -1353,44 +1367,68 @@ impl EguiSoftwareRenderInner {
         #[cfg(feature = "raster_stats")]
         let start = std::time::Instant::now();
 
-        let prepare = |(prim_idx, paint_job): (usize, PaintJob)| {
-            self.prim_prepare_update(
-                cached_primitives,
-                buffer_state_flag,
-                pixels_per_point,
-                prim_idx as u32,
-                paint_job,
-                &f,
-            )
+        let hash = |paint_job: PaintJob| self.hash_prim(pixels_per_point, paint_job);
+        let prepare = |hashed: HashedPrimitive| {
+            self.prim_prepare_update(cached_primitives, buffer_state_flag, hashed, &f)
+        };
+        // The same primitive several times in the frame, other ones between: each one has its place in the cache
+        let unique = |mut prims: Vec<HashedPrimitive>| {
+            let mut hashes = HashSet::with_capacity_and_hasher(prims.len(), Default::default());
+            for prim in &mut prims {
+                while !hashes.insert(prim.hash) {
+                    let mut hasher = Hash64::new();
+                    hasher.hash_u64(prim.hash);
+                    prim.hash = hasher.finalize();
+                }
+            }
+            prims
         };
 
         // Render paint jobs in parallel. The mesh caches only hash and scale them: too little work to share, waking
         // the threads costs more.
         #[cfg(feature = "rayon")]
         let updates: Vec<CacheUpdate<P>> = if self.caching == SoftwareRenderCaching::BlendTiled {
-            paint_jobs
-                .into_par_iter()
-                .enumerate()
-                .map(prepare)
-                .collect()
+            let hashed: Vec<_> = paint_jobs.into_par_iter().filter_map(hash).collect();
+            unique(hashed).into_par_iter().map(prepare).collect()
         } else {
-            paint_jobs.into_iter().enumerate().map(prepare).collect()
+            let hashed = paint_jobs.into_iter().filter_map(hash).collect();
+            unique(hashed).into_iter().map(prepare).collect()
         };
 
         #[cfg(not(feature = "rayon"))]
-        let updates: Vec<CacheUpdate<P>> =
-            paint_jobs.into_iter().enumerate().map(prepare).collect();
+        let updates: Vec<CacheUpdate<P>> = {
+            let hashed = paint_jobs.into_iter().filter_map(hash).collect();
+            unique(hashed).into_iter().map(prepare).collect()
+        };
 
-        updates.into_iter().for_each(|update| match update {
-            CacheUpdate::CacheReuse(hash, cache_reuse) => {
-                let cached_primitive = cached_primitives.get_mut(&hash).expect("existing hash");
-                *cached_primitive.deref_mut() = cache_reuse;
+        // The place in the last frame of this buffer of the topmost primitive so far. One that was below it is now
+        // above: it changed, even if its pixels didn't.
+        let mut top = 0;
+        for (z_order, update) in updates.into_iter().enumerate() {
+            let z_order = z_order as u32;
+            match update {
+                CacheUpdate::CacheReuse(hash, mut cache_reuse) => {
+                    let last_z_order = cache_reuse.z_order_mut(buffer_state_flag);
+                    let last = core::mem::replace(last_z_order, z_order);
+                    // Otherwise it wasn't in that frame, and is already drawn
+                    if !cache_reuse.rendered_this_frame.is_true(buffer_state_flag) {
+                        if last < top {
+                            cache_reuse.rendered_this_frame =
+                                cache_reuse.rendered_this_frame.marked(buffer_state_flag);
+                        } else {
+                            top = last;
+                        }
+                    }
+                    let cached_primitive = cached_primitives.get_mut(&hash).expect("existing hash");
+                    *cached_primitive.deref_mut() = cache_reuse;
+                }
+                CacheUpdate::New(hash, mut prim) => {
+                    *prim.z_order_mut(buffer_state_flag) = z_order;
+                    cached_primitives.insert(hash, prim);
+                }
+                CacheUpdate::None => (),
             }
-            CacheUpdate::New(hash, prim) => {
-                cached_primitives.insert(hash, prim);
-            }
-            CacheUpdate::None => (),
-        });
+        }
 
         #[cfg(feature = "raster_stats")]
         {
@@ -1832,6 +1870,16 @@ fn update_canvas_tile(
     }
 }
 
+/// A paint job in pixels, with its key in the cache.
+struct HashedPrimitive {
+    hash: u64,
+    clip_rect: egui::Rect,
+    /// The bounds of what it draws in its clip rect
+    cropped_min: Vec2,
+    cropped_max: Vec2,
+    px_mesh: PaintJob,
+}
+
 enum CacheUpdate<P> {
     CacheReuse(u64, CacheReuse),
     New(u64, P),
@@ -1846,6 +1894,13 @@ struct BufferFlags {
 #[derive(Debug, Clone, Copy)]
 struct BufferStateFlag {
     flag: u8,
+}
+
+impl BufferStateFlag {
+    /// 0 for the buffer #1
+    const fn index(self) -> usize {
+        self.flag.trailing_zeros() as usize
+    }
 }
 
 impl BufferState {
@@ -1899,7 +1954,8 @@ impl BufferFlags {
 
 /// Common fields to both cached rendering modes
 struct CacheReuse {
-    z_order: u32,
+    /// The place among the primitives of the last frame of each buffer
+    z_orders: [u32; 3],
     rect: DirtyRect,
     seen_this_or_last_frame: BufferFlags,
     seen_this_frame: BufferFlags,
@@ -1907,6 +1963,14 @@ struct CacheReuse {
 }
 
 impl CacheReuse {
+    const fn z_order(&self, buffer_state_flag: BufferStateFlag) -> u32 {
+        self.z_orders[buffer_state_flag.index()]
+    }
+
+    const fn z_order_mut(&mut self, buffer_state_flag: BufferStateFlag) -> &mut u32 {
+        &mut self.z_orders[buffer_state_flag.index()]
+    }
+
     const fn changed_this_frame(&self, buffer_state_flag: BufferStateFlag) -> bool {
         self.seen_this_or_last_frame.is_true(buffer_state_flag)
             && (!self.seen_this_frame.is_true(buffer_state_flag)
@@ -2477,6 +2541,54 @@ mod tests {
                 egui::TextureOptions::LINEAR,
             ));
         textures
+    }
+
+    #[test]
+    fn cache_sees_reordered_shapes() {
+        let (a, b) = (square(10.0, 10.0, 60.0), square(40.0, 40.0, 60.0));
+        let shape = |rect, color| clipped(rect, egui::Shape::rect_filled(rect, 0.0, color));
+        let (red, blue) = (
+            || shape(a, egui::Color32::RED),
+            || shape(b, egui::Color32::BLUE),
+        );
+        let frames = [
+            (vec![red(), blue()], Default::default()),
+            (vec![blue(), red()], Default::default()),
+            (vec![red(), blue()], Default::default()),
+        ];
+        assert_cached_frames_match_full_renders("reordered", frames);
+    }
+
+    /// Not merged in a single primitive by the clip rect of the shape between them.
+    #[test]
+    fn cache_draws_the_same_shape_twice() {
+        let shape = |rect, color| clipped(rect, egui::Shape::rect_filled(rect, 0.0, color));
+        let translucent = || {
+            shape(
+                square(10.0, 10.0, 60.0),
+                egui::Color32::from_rgba_premultiplied(100, 0, 0, 128),
+            )
+        };
+        let other = shape(square(100.0, 100.0, 20.0), egui::Color32::BLUE);
+        for caching in [
+            SoftwareRenderCaching::BlendTiled,
+            SoftwareRenderCaching::MeshTiled,
+            SoftwareRenderCaching::Mesh,
+            SoftwareRenderCaching::Direct,
+        ] {
+            let mut pixels = vec![[0; 4]; 128 * 128];
+            EguiSoftwareRender::new(ColorFieldOrder::Rgba)
+                .with_caching(caching)
+                .render(
+                    &mut BufferMutRef::new(&mut pixels, 128, 128),
+                    BufferState::Buffer1Zeroed,
+                    &egui::Context::default(),
+                    vec![translucent(), other.clone(), translucent()],
+                    &mut Default::default(),
+                    1.0,
+                );
+            assert_eq!(pixels[30 + 30 * 128], [150, 0, 0, 192], "{caching:?}");
+        }
     }
 
     #[test]
