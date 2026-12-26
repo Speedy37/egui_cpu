@@ -62,10 +62,7 @@ fn main() {
 
 ## Examples
 
-`pixel_surface` isn't on crates.io yet: clone it next to this repository first.
-
 ```sh
-git clone https://github.com/Speedy37/pixel_surface
 git clone https://github.com/Speedy37/egui_cpu
 cd egui_cpu
 cargo run --release --example winit_hello
@@ -75,7 +72,7 @@ cargo run --release --example winit_hello
 |---|---|
 | [`winit_hello`](examples/winit_hello.rs) | The smallest app: the quickstart above, with the time of the last frame |
 | [`winit`](examples/winit.rs) | The egui demo and its color test, with the average frame time in the title |
-| [`winit_raw`](examples/winit_raw.rs) | `Renderer` in your own winit event loop, drawing only what changed in a `pixel_surface`. A window switches the caching mode and shows how long the frames take |
+| [`winit_raw`](examples/winit_raw.rs) | `Renderer` in your own winit event loop, drawing only what changed in a [`pixel_surface`](https://crates.io/crates/pixel_surface). A window switches the caching mode and shows how long the frames take |
 | [`winit_viewport_test`](examples/winit_viewport_test.rs) | A button for each `ViewportCommand`, to test them on your platform |
 
 Some have options:
