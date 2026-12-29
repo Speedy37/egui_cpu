@@ -138,9 +138,10 @@ fn over([r, g, b, a]: [u8; 4], behind: [u8; 4]) -> [u8; 3] {
     ]
 }
 
-/// Skips the edges of the window, where Windows 11 draws a border.
+/// Skips the edges of the window, where Windows draws a border: up to 3 pixels on Windows Server, seen through a
+/// transparent window.
 fn first_difference(shown: &[[u8; 3]], expected: &[[u8; 3]]) -> Option<[u32; 2]> {
-    const EDGE: u32 = 2;
+    const EDGE: u32 = 3;
     let [width, height] = SIZE;
     (EDGE..height - EDGE)
         .flat_map(|y| (EDGE..width - EDGE).map(move |x| [x, y]))
