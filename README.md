@@ -6,7 +6,18 @@ This is a fork of [egui_software_backend](https://github.com/DGriffin91/egui_sof
 [DGriffin91](https://github.com/DGriffin91), with contributions from
 [Alexander Schütz](https://github.com/AlexanderSchuetz97). Thanks to them for the original renderer and winit backend!
 
-![demo](demo.png)
+![The egui demo with many windows, drawn by egui_cpu](demo.png)
+
+The CPU time to draw this frame on an AMD Ryzen 9 5950X, in 1080p as above, and in 4K with everything twice as large:
+
+| | 1080p, 1 thread | 1080p, `rayon` | 4K, 1 thread | 4K, `rayon` |
+|---|---|---|---|---|
+| Everything, as after a resize | 3.4 ms | 1.4 ms | 10.6 ms | 3.7 ms |
+| Only what changed: the dancing strings | 0.7 ms | 0.6 ms | 0.9 ms | 0.7 ms |
+
+`rayon` uses up to 4 threads. These are the times of `Renderer::render`: neither the layout by egui nor showing the
+image in a window are included. Measure them on your computer with `cargo run --release --example screenshot`, adding
+`--features rayon` for the threads.
 
 ```rs
 let ctx = egui::Context::default();
@@ -95,6 +106,7 @@ cargo run --release --example winit_hello
 | [`winit_hello`](examples/winit_hello.rs) | The smallest app: the quickstart above, with the time of the last frame |
 | [`winit`](examples/winit.rs) | The egui demo and its color test, with the average frame time in the title |
 | [`winit_raw`](examples/winit_raw.rs) | `Renderer` in your own winit event loop, drawing only what changed in a [`pixel_surface`](https://crates.io/crates/pixel_surface). A window switches the caching mode and shows how long the frames take |
+| [`screenshot`](examples/screenshot.rs) | The image above, drawn without a window, and its timings. Give it a path to save it |
 | [`winit_viewport_test`](examples/winit_viewport_test.rs) | A button for each `ViewportCommand`, to test them on your platform |
 
 Some have options:
