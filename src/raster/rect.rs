@@ -116,13 +116,14 @@ fn draw_rect_impl<const VERT_COL_VARY: bool, const VERT_UVS_VARY: bool, const AL
             let min_uv = [ts_min.x as u32, ts_min.y as u32];
             // unorm_mult(t, 255) == t, and images are often drawn with a white tint
             let tint = draw.const_vert_color_u8x4;
+            let texels = texture.texels();
             for (y, tex_row) in (min_y..max_y).zip(min_uv[1]..) {
                 let tex_row_start = tex_row * texture.width as u32;
                 let tex_start = tex_row_start + min_uv[0];
                 let tex_end = tex_start + max_x - min_x;
 
                 let dst = &mut buffer.get_mut_span(min_x, max_x, y);
-                let src = &texture.data[as_usize(tex_start)..as_usize(tex_end)];
+                let src = &texels[as_usize(tex_start)..as_usize(tex_end)];
 
                 if tint == [255; 4] {
                     egui_blend_u8_slice_simd(simd, src, dst);

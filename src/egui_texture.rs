@@ -1,5 +1,5 @@
-use alloc::vec::Vec;
-use egui::{Color32, TextureFilter, TextureOptions, Vec2, vec2};
+use alloc::sync::Arc;
+use egui::{Color32, ColorImage, TextureFilter, TextureOptions, Vec2, vec2};
 use fearless_simd::Simd;
 
 use crate::{
@@ -7,8 +7,19 @@ use crate::{
     color::{swizzle_rgba_bgra, u8x4_to_vec4_255, vec4_255_to_u8x4_simd},
 };
 
+fn to_order(field_order: ColorFieldOrder, color: Color32) -> Color32 {
+    match field_order {
+        ColorFieldOrder::Rgba => color,
+        ColorFieldOrder::Bgra => {
+            let [r, g, b, a] = swizzle_rgba_bgra(color.to_array());
+            Color32::from_rgba_premultiplied(r, g, b, a)
+        }
+    }
+}
+
 pub struct EguiTexture {
-    pub data: Vec<[u8; 4]>,
+    /// In the order of the output, whatever `ColorImage` says: the one of egui if it is the same
+    image: Arc<ColorImage>,
     // Common case: The default egui texture has the top-left corner pixel fully white.
     // https://github.com/emilk/egui/blob/c97c065a575ec6e657bb42872890a00d0fb391c1/crates/epaint/src/lib.rs#L92
     pub uv_zero_val: [u8; 4],
@@ -26,32 +37,55 @@ pub struct EguiTexture {
 }
 
 impl EguiTexture {
+    /// Shares the image if it already is in the `field_order`.
     pub fn new(
         field_order: ColorFieldOrder,
         options: TextureOptions,
-        size: [usize; 2],
-        pixels: &[Color32],
+        image: &Arc<ColorImage>,
         version: u64,
     ) -> EguiTexture {
-        let data = pixels
-            .iter()
-            .map(|p| match field_order {
-                ColorFieldOrder::Rgba => p.to_array(),
-                ColorFieldOrder::Bgra => swizzle_rgba_bgra(p.to_array()),
-            })
-            .collect::<Vec<_>>();
-        let uv_zero_val = data[0];
+        let size = image.resolution();
+        let image = match field_order {
+            ColorFieldOrder::Rgba => image.clone(),
+            ColorFieldOrder::Bgra => {
+                let pixels = image.pixels().iter().map(|p| to_order(field_order, *p));
+                Arc::new(ColorImage::new(size, pixels.collect()))
+            }
+        };
         EguiTexture {
-            data,
+            uv_zero_val: image.pixels()[0].to_array(),
+            image,
             width_extent: size[0] as i32 - 1,
             height_extent: size[1] as i32 - 1,
             width: size[0],
             height: size[1],
             fsize: vec2(size[0] as f32, size[1] as f32),
             options,
-            uv_zero_val,
             version,
         }
+    }
+
+    /// Replaces the pixels from `pos` on. If the image is shared, it is copied first.
+    pub fn update(&mut self, field_order: ColorFieldOrder, [x, y]: [usize; 2], part: &ColorImage) {
+        let pixels = Arc::make_mut(&mut self.image).pixels_mut();
+        let width = part.width().max(1);
+        for (row, src) in part.pixels().chunks_exact(width).enumerate() {
+            let start = x + (y + row) * self.width;
+            for (dst, src) in pixels[start..start + width].iter_mut().zip(src) {
+                *dst = to_order(field_order, *src);
+            }
+        }
+        self.uv_zero_val = pixels[0].to_array();
+    }
+
+    /// The pixels, row by row
+    pub fn texels(&self) -> &[[u8; 4]] {
+        self.image.as_raw().as_chunks().0
+    }
+
+    #[inline(always)]
+    fn texel(&self, x: i32, y: i32) -> [u8; 4] {
+        self.image.pixels()[x as usize + y as usize * self.width].to_array()
     }
 
     #[allow(dead_code)]
@@ -60,7 +94,7 @@ impl EguiTexture {
         let ss_y = ((uv.y * self.fsize.y) as i32)
             .max(0)
             .min(self.height_extent);
-        self.data[ss_x as usize + ss_y as usize * self.width]
+        self.texel(ss_x, ss_y)
     }
 
     #[inline(always)]
@@ -87,7 +121,7 @@ impl EguiTexture {
             // The texel containing uv, as a GPU samples it: not the bilinear sample origin, half a texel before
             let x = ((uv.x * w).floor() as i32).max(0).min(self.width_extent);
             let y = ((uv.y * h).floor() as i32).max(0).min(self.height_extent);
-            return self.data[(x as usize) + (y as usize) * self.width];
+            return self.texel(x, y);
         }
 
         let sx = uv.x * w - 0.5;
@@ -106,16 +140,16 @@ impl EguiTexture {
         let x1c = x1.max(0).min(self.width_extent);
         let y1c = y1.max(0).min(self.height_extent);
 
-        let c00 = self.data[(x0c as usize) + (y0c as usize) * self.width];
+        let c00 = self.texel(x0c, y0c);
 
         if fx == 0.0 && fy == 0.0 {
             // if these are 0 the px at 0,0 will have full influence. Equivalent to nearest sampling.
             return c00;
         }
 
-        let c10 = self.data[(x1c as usize) + (y0c as usize) * self.width];
-        let c01 = self.data[(x0c as usize) + (y1c as usize) * self.width];
-        let c11 = self.data[(x1c as usize) + (y1c as usize) * self.width];
+        let c10 = self.texel(x1c, y0c);
+        let c01 = self.texel(x0c, y1c);
+        let c11 = self.texel(x1c, y1c);
 
         let v00 = u8x4_to_vec4_255(&c00);
         let v10 = u8x4_to_vec4_255(&c10);
@@ -129,5 +163,30 @@ impl EguiTexture {
 
         // The weights sum to 1, so this stays in 0..255
         vec4_255_to_u8x4_simd(simd, &(v00 * w00 + v01 * w01 + v10 * w10 + v11 * w11))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_is_shared_in_its_own_order_and_never_modified() {
+        let [red, blue, green] = [Color32::RED, Color32::BLUE, Color32::GREEN];
+        for order in [ColorFieldOrder::Rgba, ColorFieldOrder::Bgra] {
+            let image = Arc::new(ColorImage::filled([3, 2], red));
+            let mut texture = EguiTexture::new(order, TextureOptions::NEAREST, &image, 0);
+            let shared = matches!(order, ColorFieldOrder::Rgba);
+            assert_eq!(Arc::ptr_eq(&texture.image, &image), shared);
+
+            texture.update(order, [0, 1], &ColorImage::filled([2, 1], blue));
+            texture.update(order, [0, 0], &ColorImage::filled([1, 1], green));
+            texture.update(order, [0, 0], &ColorImage::filled([0, 0], green));
+            let expected =
+                [green, red, red, blue, blue, red].map(|c| to_order(order, c).to_array());
+            assert_eq!(texture.texels(), expected);
+            assert_eq!(texture.uv_zero_val, expected[0]);
+            assert!(image.pixels().iter().all(|p| *p == red));
+        }
     }
 }

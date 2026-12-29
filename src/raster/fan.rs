@@ -224,8 +224,8 @@ fn draw_convex_fan_impl(
 #[cfg(test)]
 mod tests {
     use ahash::HashMap;
-    use alloc::vec;
-    use egui::{Color32, Mesh, Pos2, Rect, TextureId, TextureOptions, pos2, vec2};
+    use alloc::{sync::Arc, vec};
+    use egui::{Color32, ColorImage, Mesh, Pos2, Rect, TextureId, TextureOptions, pos2, vec2};
 
     use super::*;
     use crate::{ColorFieldOrder, egui_texture::EguiTexture, render::draw_egui_mesh};
@@ -251,8 +251,7 @@ mod tests {
             EguiTexture::new(
                 ColorFieldOrder::Rgba,
                 TextureOptions::default(),
-                [1, 1],
-                &[Color32::WHITE],
+                &Arc::new(ColorImage::filled([1, 1], Color32::WHITE)),
                 0,
             ),
         );

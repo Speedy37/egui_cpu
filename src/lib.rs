@@ -77,7 +77,7 @@ use core::ops::Range;
 #[cfg(feature = "raster_stats")]
 use std::sync::Arc;
 
-use alloc::{borrow::Cow, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 
 use ahash::HashMap;
 use egui::Vec2;
@@ -87,7 +87,7 @@ use crate::stats::RenderStats;
 use fearless_simd::Level;
 
 use crate::{
-    color::{egui_blend_u8_slice_simd, swizzle_rgba_bgra},
+    color::egui_blend_u8_slice_simd,
     egui_texture::EguiTexture,
     hash::Hash64,
     job::{JobItem, PaintJob},
@@ -125,7 +125,7 @@ const TILE_SIZE: u32 = 64;
 /// The order of the four bytes of a pixel in the buffer.
 #[derive(Copy, Clone, Default)]
 pub enum ColorFieldOrder {
-    /// Red first, as in most image files
+    /// Red first, as in most image files and in egui, whose images are then shared instead of copied
     #[default]
     Rgba,
     /// Blue first, as most windows expect
@@ -724,41 +724,18 @@ impl RendererInner {
                         "TextureOptions magnification and minification not matching is unsupported."
                     );
                 }
-                let pixels = match &delta.image {
-                    egui::ImageData::Color(image) => {
-                        assert_eq!(image.width() * image.height(), image.pixels().len());
-                        Cow::Borrowed(image.pixels())
-                    }
-                };
-                let size = delta.image.resolution();
+                let egui::ImageData::Color(image) = &delta.image;
                 if let Some(pos) = delta.pos {
                     if let Some(texture) = self.textures.get_mut(id) {
                         // New glyphs are added to the font atlas beside those already drawn, which stay valid
                         if *id != egui::TextureId::default() {
                             texture.version = version;
                         }
-                        for y in 0..size[1] {
-                            for x in 0..size[0] {
-                                let src_pos = x + y * size[0];
-                                let dest_pos = (x + pos[0]) + (y + pos[1]) * texture.width;
-                                texture.data[dest_pos] = match self.output_field_order {
-                                    ColorFieldOrder::Rgba => pixels[src_pos].to_array(),
-                                    ColorFieldOrder::Bgra => {
-                                        swizzle_rgba_bgra(pixels[src_pos].to_array())
-                                    }
-                                };
-                            }
-                        }
+                        texture.update(self.output_field_order, pos, image);
                     }
                 } else {
-                    let new_texture = EguiTexture::new(
-                        self.output_field_order,
-                        delta.options,
-                        size,
-                        &pixels,
-                        version,
-                    );
-
+                    let new_texture =
+                        EguiTexture::new(self.output_field_order, delta.options, image, version);
                     self.textures.insert(*id, new_texture);
                 }
             }

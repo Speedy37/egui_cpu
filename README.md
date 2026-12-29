@@ -14,13 +14,14 @@ What it takes to draw this frame on an AMD Ryzen 9 5950X, in 1080p as above, and
 |---|---|---|---|---|
 | Everything, as after a resize | 3.4 ms | 1.4 ms | 10.6 ms | 3.7 ms |
 | Only what changed: the dancing strings | 0.7 ms | 0.6 ms | 0.9 ms | 0.7 ms |
-| Memory of the renderer | 1.7 MB | 1.7 MB | 2.9 MB | 2.9 MB |
+| Memory of the renderer | 1.7 MB | 1.7 MB | 2.8 MB | 2.8 MB |
 
 - `rayon` uses up to 4 threads.
 - The times are those of `Renderer::render`: neither the layout by egui nor showing the image in a window are included.
-- The memory is mostly a copy of the textures of egui: its font atlas and the images. The buffer drawn in is not
-  included: 8.3 MB in 1080p, 33.2 MB in 4K. The renderer keeps a second one if yours doesn't have the last frame
-  (`BufferState::Unknown` and `Blend`).
+- The memory is mostly the font atlas of egui, copied. Its images are copied too, unless you draw in RGBA, the order of
+  egui: then they are shared with it.
+- The buffer drawn in is not included: 8.3 MB in 1080p, 33.2 MB in 4K. The renderer keeps a second one if yours doesn't
+  have the last frame (`BufferState::Unknown` and `Blend`).
 
 Measure it on your computer with `cargo run --release --example screenshot`, adding `--features rayon` for the threads.
 

@@ -63,6 +63,7 @@ fn draw_text_impl(
     let clip_max_x = ((clip_rect.max.x + 0.5) as i64).clamp(0, buffer.width as i64);
     let clip_max_y = ((clip_rect.max.y + 0.5) as i64).clamp(0, buffer.height as i64);
     let ppp = text.pixels_per_point;
+    let texels = texture.texels();
 
     for row in &text.galley.rows {
         let mesh = &row.visuals.mesh;
@@ -113,9 +114,8 @@ fn draw_text_impl(
                 }
                 for y in cy0..cy1 {
                     let v = (v0 + y - y0) as usize;
-                    let Some(src) = texture
-                        .data
-                        .get(v * texture.width + u..v * texture.width + u + width)
+                    let Some(src) =
+                        texels.get(v * texture.width + u..v * texture.width + u + width)
                     else {
                         break;
                     };
