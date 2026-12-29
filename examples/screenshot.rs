@@ -1,10 +1,14 @@
-//! Draws the screenshot of the README without a window, and prints how long it takes on the CPU, in 4K too:
+//! Draws the screenshot of the README without a window, and prints the time and the memory it takes, in 4K too:
 //!
 //! `cargo run --release --example screenshot -- demo.png`, with `--features rayon` for several threads.
 
 use egui::{Context, FullOutput, Id, Pos2, RawInput, Rect, Shape, TexturesDelta, pos2, vec2};
 use egui_cpu::{BufferMutRef, BufferState, ColorFieldOrder, Renderer};
-use std::time::Instant;
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    time::Instant,
+};
 
 /// In points
 const SIZE: egui::Vec2 = vec2(1536.0, 864.0);
@@ -98,6 +102,40 @@ impl Demo {
     }
 }
 
+/// Counts the allocated bytes.
+struct Counter;
+
+static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+/// The most at the same time, since the start of the last [`measure_peak`]
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static COUNTER: Counter = Counter;
+
+// SAFETY: only forwards to the system allocator.
+unsafe impl GlobalAlloc for Counter {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let allocated = ALLOCATED.fetch_add(layout.size(), Relaxed) + layout.size();
+        PEAK.fetch_max(allocated, Relaxed);
+        // SAFETY: the caller respects the contract, which is the same.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        ALLOCATED.fetch_sub(layout.size(), Relaxed);
+        // SAFETY: the caller respects the contract, which is the same.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+/// The most that `run` allocates at the same time, in bytes
+fn measure_peak(run: impl FnOnce()) -> usize {
+    let before = ALLOCATED.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    run();
+    PEAK.load(Relaxed) - before
+}
+
 const RUNS: usize = 200;
 
 /// The median time of a run, in milliseconds
@@ -168,8 +206,25 @@ fn draw(width: u32, height: u32) -> Vec<[u8; 4]> {
     });
     let copies: Vec<_> = frames.iter().cycle().take(RUNS).cloned().collect();
     let changes = time(copies, |shapes| render(&mut renderer, shapes));
+
+    // The most the renderer has at the same time: what a frame adds to what is kept from the one before. The given
+    // shapes are already allocated.
+    let shapes = frames[0].clone();
+    let added = measure_peak(|| render(&mut renderer, shapes));
+    // The frame of the screenshot
+    render(&mut renderer, frames[1].clone());
+    let allocated = ALLOCATED.load(Relaxed);
+    drop(renderer);
+    let kept = allocated - ALLOCATED.load(Relaxed);
+
+    let mb = |bytes: usize| bytes as f64 / 1e6;
+    println!("{width}x{height}");
+    println!("  everything drawn: {all:.2} ms");
+    println!("  only the strings: {changes:.2} ms");
+    println!("  memory of the renderer: {:.1} MB", mb(kept + added));
     println!(
-        "{width}x{height}: everything drawn {all:.2} ms, only the strings move {changes:.2} ms"
+        "  and of the image: {:.1} MB",
+        mb(size_of_val(pixels.as_slice()))
     );
     pixels
 }
