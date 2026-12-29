@@ -101,40 +101,27 @@ enum WinitAppStateMachine<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiAp
 }
 
 struct ConfiguredAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp> {
-    /////////// DANGER ZONE DO NOT CHANGE THE ORDER OF THOSE FIELDS ////////////////////
-    // WAYLAND BUG: The wayland clipboard blows up with a segmentation fault if
-    // If the fields are dropped in the wrong order. Other platforms are not affected by drop order.
-    // Fields of a struct are dropped in declaration order. https://doc.rust-lang.org/reference/destructors.html
     egui_context: Context,
-    /////////////////// END OF DANGER ZONE//////////////////////////////////////
     config: Config,
     renderer: Renderer,
     egui_app_factory: EguiAppFactory,
 }
 
 struct WindowInitializedAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp> {
-    /////////// DANGER ZONE DO NOT CHANGE THE ORDER OF THOSE FIELDS ////////////////////
-    // WAYLAND BUG: The wayland clipboard blows up with a segmentation fault if
-    // If the fields are dropped in the wrong order. Other platforms are not affected by drop order.
-    // Fields of a struct are dropped in declaration order. https://doc.rust-lang.org/reference/destructors.html
     egui_context: Context,
     window: Rc<Window>,
-    /////////////////// END OF DANGER ZONE//////////////////////////////////////
     config: Config,
     renderer: Renderer,
     egui_app_factory: EguiAppFactory,
 }
 
 struct RunningEguiAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp> {
-    /////////// DANGER ZONE DO NOT CHANGE THE ORDER OF THOSE FIELDS ////////////////////
-    // WAYLAND BUG: The wayland clipboard blows up with a segmentation fault if
-    // If the fields are dropped in the wrong order. Other platforms are not affected by drop order.
-    // Fields of a struct are dropped in declaration order. https://doc.rust-lang.org/reference/destructors.html
     egui_context: Context,
     surface: pixel_surface::Surface<Rc<Window>>,
+    /// Before `window`, to be dropped first: its Wayland clipboard has a raw pointer to the connection, that only the
+    /// window keeps open once the event loop is dropped. `exiting` drops both earlier, but not when the app panics.
     egui_winit: egui_winit::State,
     window: Rc<Window>,
-    /////////////////// END OF DANGER ZONE//////////////////////////////////////
     config: Config,
     last_frame_time: Option<Duration>,
     renderer: Renderer,
@@ -456,6 +443,13 @@ impl<EguiApp: App, InitSurface: FnMut(Context) -> EguiApp> ApplicationHandler<Us
             Self::Running(state) => {
                 *self = Self::WindowInitialized(state.suspend());
             }
+        }
+    }
+
+    /// Drops the window and what uses it before the event loop, which `EventLoop::run_app` drops before `self`.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if !matches!(self, Self::Dead(_)) {
+            *self = Self::Dead(None);
         }
     }
 }
