@@ -64,6 +64,24 @@ fn main() {
 }
 ```
 
+## Features
+
+| Feature | Default | What it adds |
+|---|---|---|
+| `std` | yes | Detects the best SIMD instructions of the CPU at runtime |
+| `winit` | yes | `run_app`, to show an app in a window |
+| `clipboard` | yes | With `winit`: copy and paste with other apps |
+| `links` | yes | With `winit`: opens links in the browser |
+| `rayon` | no | Draws with several threads |
+| `log` | no | Logs some errors with the `log` crate |
+| `raster_stats` | no | Detailed timings |
+
+`clipboard` and `links` add about 40 dependencies. To do without them:
+
+```toml
+egui_cpu = { version = "0.1", default-features = false, features = ["std", "winit"] }
+```
+
 ## Examples
 
 ```sh

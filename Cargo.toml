@@ -68,7 +68,7 @@ opt-level = 3
 opt-level = 3
 
 [features]
-default = ["std", "winit"]
+default = ["std", "winit", "clipboard", "links"]
 
 ## Runtime detection of the best SIMD level (SSE4.2, AVX2, AVX-512) on x86, the baseline one without it.
 std = ["fearless_simd/std"]
@@ -82,6 +82,12 @@ rayon = ["dep:rayon"]
 raster_stats = ["std"]
 test_render = ["dep:image", "dep:egui_kittest"]
 winit = ["dep:winit", "dep:pixel_surface", "egui-winit"]
+
+## With `winit`, copy and paste with other apps. Without it, they only work within the app.
+clipboard = ["egui-winit?/clipboard"]
+
+## With `winit`, open the links in the browser. Without it, clicking them does nothing.
+links = ["egui-winit?/links"]
 
 ## Expose the kernels of `color/research.rs` (the `unorm_mult` and blend variants of the `color` docs) for
 ## `benches/research.rs`.
