@@ -136,10 +136,13 @@ pub fn draw_convex_fan(
 ) {
     // Not inlined in its caller: without this, it is compiled without the target features of `simd`, and its
     // fearless_simd operations become function calls
-    simd.vectorize(|| draw_convex_fan_impl(simd, buffer, clip_bounds, fan, color, alpha_blend))
+    simd.vectorize(
+        #[inline(always)]
+        || draw_convex_fan_impl(simd, buffer, clip_bounds, fan, color, alpha_blend),
+    )
 }
 
-#[inline]
+#[inline(always)]
 fn draw_convex_fan_impl(
     simd: impl Simd,
     buffer: &mut BufferMutRef,

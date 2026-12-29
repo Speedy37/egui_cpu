@@ -25,13 +25,13 @@ pub fn draw_rect(
 ) {
     macro_rules! draw {
         ($($bools:literal),*) => {
-            simd.vectorize(|| draw_rect_impl::<$($bools),*>(simd, buffer, texture, draw))
+            simd.vectorize(#[inline(always)] || draw_rect_impl::<$($bools),*>(simd, buffer, texture, draw))
         };
     }
     specialize!(draw, vert_col_vary, vert_uvs_vary, alpha_blend)
 }
 
-#[inline]
+#[inline(always)]
 fn draw_rect_impl<const VERT_COL_VARY: bool, const VERT_UVS_VARY: bool, const ALPHA_BLEND: bool>(
     simd: impl Simd,
     buffer: &mut BufferMutRef,
@@ -93,7 +93,7 @@ fn draw_rect_impl<const VERT_COL_VARY: bool, const VERT_UVS_VARY: bool, const AL
             |x: u32, y: u32| min_uv + uv_step * (vec2(x as f32 + 0.5, y as f32 + 0.5) - tri_min);
 
         let ts_min = uv_at(min_x, min_y) * texture.fsize;
-        let ts_max = max_uv * texture.fsize;
+        let ts_last = uv_at(max_x - 1, max_y - 1) * texture.fsize;
 
         let use_nearest_sampling = {
             let ss_step = uv_step * texture.fsize;
@@ -108,8 +108,10 @@ fn draw_rect_impl<const VERT_COL_VARY: bool, const VERT_UVS_VARY: bool, const AL
             steps_are_1px && start_on_texture_px_center
         };
 
-        let no_texture_wrap_or_overflow =
-            (ts_max.x as usize) < texture.width && (ts_max.y as usize) < texture.height;
+        let no_texture_wrap_or_overflow = ts_min.x >= 0.0
+            && ts_min.y >= 0.0
+            && ts_last.x < texture.fsize.x
+            && ts_last.y < texture.fsize.y;
 
         if use_nearest_sampling && no_texture_wrap_or_overflow {
             // Can just directly blend the texture over the dst buffer, no need to sample with uv

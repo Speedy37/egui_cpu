@@ -210,8 +210,8 @@ fn draw_egui_mesh_impl(
             continue;
         }
 
-        let mut vert_uvs_vary = !(draw.uv[0] == draw.uv[1] && draw.uv[0] == draw.uv[2]);
-        let mut vert_col_vary = !(color0_u8x4 == color1_u8x4 && color0_u8x4 == color2_u8x4);
+        let vert_uvs_vary = !(draw.uv[0] == draw.uv[1] && draw.uv[0] == draw.uv[2]);
+        let vert_col_vary = !(color0_u8x4 == color1_u8x4 && color0_u8x4 == color2_u8x4);
         let mut alpha_blend = true;
 
         if !vert_uvs_vary {
@@ -241,7 +241,7 @@ fn draw_egui_mesh_impl(
             alpha_blend = false;
         }
 
-        let find_rects = convert_tris_to_rects && !vert_col_vary && i + 6 < indices.len();
+        let find_rects = convert_tris_to_rects && !vert_col_vary && i + 6 <= indices.len();
         let mut found_rect = false;
 
         if find_rects {
@@ -254,7 +254,10 @@ fn draw_egui_mesh_impl(
             tri2[1].pos += vert_offset;
             tri2[2].pos += vert_offset;
 
-            found_rect = tri_verts_match_corners(tri_min, tri_max, tri, tri2);
+            let same_color = tri2.iter().all(|v| v.color == tri[0].color);
+            found_rect = same_color
+                && tri_verts_match_corners(tri_min, tri_max, tri, tri2)
+                && uvs_match_corners(tri_min, tri, tri2);
 
             if found_rect {
                 let tri_area = egui_orient2df(&tri[0].pos, &tri[1].pos, &tri[2].pos).abs();
@@ -265,20 +268,6 @@ fn draw_egui_mesh_impl(
                     if rect_area.abs() < 0.25 {
                         i += 6; // Skip both tris
                         continue; // early out of rects smaller than quarter px
-                    }
-
-                    if !vert_uvs_vary {
-                        let tri2_uvs_match = tri[0].uv == tri2[0].uv
-                            && tri[0].uv == tri2[1].uv
-                            && tri[0].uv == tri2[2].uv;
-                        vert_uvs_vary = vert_uvs_vary && tri2_uvs_match;
-                    }
-
-                    if !vert_col_vary {
-                        let tri2_colors_match = tri[0].color == tri2[0].color
-                            && tri[0].color == tri2[1].color
-                            && tri[0].color == tri2[2].color;
-                        vert_col_vary = vert_col_vary && tri2_colors_match;
                     }
                 } else {
                     found_rect = false;
@@ -388,4 +377,100 @@ fn tri_verts_match_corners(
         && (close(tri2[1].pos.y, tri_min.y) || close(tri2[1].pos.y, tri_max.y))
         && (close(tri2[2].pos.x, tri_min.x) || close(tri2[2].pos.x, tri_max.x))
         && (close(tri2[2].pos.y, tri_min.y) || close(tri2[2].pos.y, tri_max.y))
+}
+
+/// Whether the texture is neither flipped nor rotated, given two triangles that match the corners of a rect: the draw
+/// of a rect only takes the range of the uvs.
+fn uvs_match_corners(tri_min: Vec2, tri: [Vertex; 3], tri2: [Vertex; 3]) -> bool {
+    let uv_min = tri[0].uv.min(tri[1].uv).min(tri[2].uv);
+    let uv_max = tri[0].uv.max(tri[1].uv).max(tri[2].uv);
+    tri.iter().chain(&tri2).all(|v| {
+        let x = if v.pos.x == tri_min.x {
+            uv_min.x
+        } else {
+            uv_max.x
+        };
+        let y = if v.pos.y == tri_min.y {
+            uv_min.y
+        } else {
+            uv_max.y
+        };
+        v.uv == egui::pos2(x, y)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{sync::Arc, vec, vec::Vec};
+    use egui::{Color32, ColorImage, Mesh, Rect, TextureId, TextureOptions, pos2};
+
+    use super::*;
+    use crate::ColorFieldOrder;
+
+    /// Whole images, alone or not in their mesh, drawn as rects and as triangles
+    #[test]
+    fn images_are_not_unflipped() {
+        const SIZE: usize = 8;
+        let pixels = (0..SIZE * SIZE).map(|i| Color32::from_rgb(i as u8 * 3, 200 - i as u8, 70));
+        let image = Arc::new(ColorImage::new([SIZE, SIZE], pixels.collect()));
+        let level = Level::baseline();
+        let options = TextureOptions::default();
+        let texture = EguiTexture::new(level, ColorFieldOrder::Rgba, options, &image, 0);
+        let textures = HashMap::from_iter([(TextureId::default(), texture)]);
+
+        let [a, b, c, d] = [[0, 0], [1, 0], [0, 1], [1, 1]];
+        // As drawn, flipped in x, in y, in both, transposed, and rotated both ways
+        let corners = [
+            [a, b, c, d],
+            [b, a, d, c],
+            [c, d, a, b],
+            [d, c, b, a],
+            [a, c, b, d],
+            [c, a, d, b],
+            [b, d, a, c],
+        ];
+        for scale in [1, 3] {
+            for uvs in corners {
+                for quads in [1, 2] {
+                    let size = SIZE * scale;
+                    let (width, height) = (size * quads, size);
+                    let mut mesh = Mesh::default();
+                    for quad in 0..quads {
+                        let min = pos2((quad * size) as f32, 0.0);
+                        let rect = Rect::from_min_size(min, egui::Vec2::splat(size as f32));
+                        let first = mesh.vertices.len();
+                        mesh.add_rect_with_uv(rect, Rect::ZERO, Color32::WHITE);
+                        for vertex in &mut mesh.vertices[first..] {
+                            let right = usize::from(vertex.pos.x > min.x);
+                            let bottom = usize::from(vertex.pos.y > min.y);
+                            let [u, v] = uvs[right + 2 * bottom];
+                            vertex.uv = pos2(u as f32, v as f32);
+                        }
+                    }
+                    let draw = |as_rects| -> Vec<[u8; 4]> {
+                        let mut pixels = vec![[0; 4]; width * height];
+                        draw_egui_mesh(
+                            level,
+                            &textures,
+                            &mut BufferMutRef::new(&mut pixels, width as u32, height as u32),
+                            &Rect::EVERYTHING,
+                            &mesh,
+                            Vec2::ZERO,
+                            as_rects,
+                            as_rects,
+                            #[cfg(all(feature = "raster_stats", not(feature = "rayon")))]
+                            &Default::default(),
+                        );
+                        pixels
+                    };
+                    let (rects, triangles) = (draw(true), draw(false));
+                    let max_diff = (rects.as_flattened().iter())
+                        .zip(triangles.as_flattened())
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max();
+                    assert!(max_diff <= Some(1), "{max_diff:?} {scale} {uvs:?} {quads}");
+                }
+            }
+        }
+    }
 }

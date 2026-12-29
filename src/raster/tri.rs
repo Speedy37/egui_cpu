@@ -23,13 +23,13 @@ pub fn draw_tri(
 ) {
     macro_rules! draw {
         ($($bools:literal),*) => {
-            simd.vectorize(|| draw_tri_impl::<$($bools),*>(simd, buffer, texture, draw))
+            simd.vectorize(#[inline(always)] || draw_tri_impl::<$($bools),*>(simd, buffer, texture, draw))
         };
     }
     specialize!(draw, vert_col_vary, vert_uvs_vary, alpha_blend)
 }
 
-#[inline]
+#[inline(always)]
 fn draw_tri_impl<const VERT_COL_VARY: bool, const VERT_UVS_VARY: bool, const ALPHA_BLEND: bool>(
     simd: impl Simd,
     buffer: &mut BufferMutRef,
