@@ -125,7 +125,7 @@ const TILE_SIZE: u32 = 64;
 /// The order of the four bytes of a pixel in the buffer.
 #[derive(Copy, Clone, Default)]
 pub enum ColorFieldOrder {
-    /// Red first, as in most image files and in egui, whose images are then shared instead of copied
+    /// Red first, as in most image files
     #[default]
     Rgba,
     /// Blue first, as most windows expect
@@ -725,13 +725,14 @@ impl RendererInner {
                     );
                 }
                 let egui::ImageData::Color(image) = &delta.image;
+                let is_font_atlas = *id == egui::TextureId::default();
                 if let Some(pos) = delta.pos {
                     if let Some(texture) = self.textures.get_mut(id) {
                         // New glyphs are added to the font atlas beside those already drawn, which stay valid
-                        if *id != egui::TextureId::default() {
+                        if !is_font_atlas {
                             texture.version = version;
                         }
-                        texture.update(self.simd_level, self.output_field_order, pos, image);
+                        texture.update(self.simd_level, pos, image);
                     }
                 } else {
                     let new_texture = EguiTexture::new(
@@ -739,6 +740,7 @@ impl RendererInner {
                         self.output_field_order,
                         delta.options,
                         image,
+                        is_font_atlas,
                         version,
                     );
                     self.textures.insert(*id, new_texture);

@@ -534,6 +534,9 @@ macro_rules! egui_blend_chunks {
     ) => {{
         // the alpha of each pixel in its 4 bytes
         let alpha_idx: $u8s<S> = core::array::from_fn(|i| (i % 16) as u8 | 3).simd_into($simd);
+        // [2, 1, 0, 3, 6, 5, 4, 7, …]: as [`swizzle_rgba_bgra`], that LLVM doesn't always make a shuffle of
+        let bgra_idx: $u8s<S> =
+            core::array::from_fn(|i| [2, 1, 0, 3][i % 4] + (i % 16 / 4 * 4) as u8).simd_into($simd);
         let mul: Option<$u8s<S>> = $mul.map(|mul| $simd.$splat_u32(u32::from_le_bytes(mul)).bitcast());
         let (dst_chunks, dst) = $dst.as_chunks_mut::<$px>();
         // dst first: zip pulls from its first iterator before the second, so `$srcs` (that can call a `tint_fn`) is
@@ -542,6 +545,9 @@ macro_rules! egui_blend_chunks {
             let src: [[u8; 4]; $px] = src;
             let src: [u8; $px * 4] = src.as_flattened().try_into().unwrap();
             let mut src: $u8s<S> = src.simd_into($simd);
+            if SWIZZLE {
+                src = $simd.$swizzle(src, bgra_idx);
+            }
             if let Some(mul) = mul {
                 src = $unorm_mult($simd, src, mul);
             }
@@ -560,7 +566,7 @@ macro_rules! egui_blend_chunks {
 pub fn egui_blend_u8_slice_simd<S: Simd>(simd: S, src: &[[u8; 4]], dst: &mut [[u8; 4]]) {
     // inlined with a constant None: no tinting left in the code
     assert_eq!(src.len(), dst.len());
-    egui_blend_u8_slice_src_simd(simd, src, None, dst);
+    egui_blend_u8_slice_src_simd::<_, false>(simd, src, None, dst);
 }
 
 /// Draws each `src[i] * tint` (as unorm) over `dst[i]`, like `reference::egui_blend_u8_slice_tinted`, or
@@ -573,7 +579,24 @@ pub fn egui_blend_u8_slice_tinted_simd<S: Simd>(
     dst: &mut [[u8; 4]],
 ) {
     assert_eq!(src.len(), dst.len());
-    egui_blend_u8_slice_src_simd(simd, src, Some(tint), dst);
+    egui_blend_u8_slice_src_simd::<_, false>(simd, src, Some(tint), dst);
+}
+
+/// [`egui_blend_u8_slice_simd`], or [`egui_blend_u8_slice_tinted_simd`] with a tint, of the [`swizzle_rgba_bgra`] of each
+/// `src[i]`. The tint isn't swizzled.
+#[inline(always)]
+pub fn egui_blend_u8_slice_swizzled_simd<S: Simd>(
+    simd: S,
+    src: &[[u8; 4]],
+    tint: Option<[u8; 4]>,
+    dst: &mut [[u8; 4]],
+) {
+    assert_eq!(src.len(), dst.len());
+    // a constant Option in each branch, for the pixel loops not to test it
+    match tint {
+        Some(tint) => egui_blend_u8_slice_src_simd::<_, true>(simd, src, Some(tint), dst),
+        None => egui_blend_u8_slice_src_simd::<_, true>(simd, src, None, dst),
+    }
 }
 
 /// Draws `src * tint_fn()` (as unorm) over each `dst[i]`, calling `tint_fn` once per pixel in order, like
@@ -588,7 +611,7 @@ pub fn egui_blend_u8_slice_one_src_tinted_fn_simd<S: Simd>(
     vert_col_stepper: &mut AttributeStepper<Vec4>,
     dst: &mut [[u8; 4]],
 ) {
-    egui_blend_u8_slice_src_simd(
+    egui_blend_u8_slice_src_simd::<_, false>(
         simd,
         TintFn {
             simd,
@@ -659,12 +682,13 @@ impl<'a, S: Simd> SrcPixels for TintFn<'a, S> {
     }
 }
 
-/// Draws each `srcs` pixel times `mul` (as unorm, when not `None`) over `dst[i]`.
+/// Draws each `srcs` pixel, through [`swizzle_rgba_bgra`] if `SWIZZLE`, times `mul` (as unorm, when not `None`) over
+/// `dst[i]`.
 ///
 /// One vector at a time: 16 pixels on AVX-512, 8 on AVX2, 4 on SSE4.2 and NEON, then the smaller widths for the
 /// rest, then one by one.
 #[inline(always)]
-fn egui_blend_u8_slice_src_simd<S: Simd>(
+fn egui_blend_u8_slice_src_simd<S: Simd, const SWIZZLE: bool>(
     simd: S,
     mut srcs: impl SrcPixels,
     mul: Option<[u8; 4]>,
@@ -722,6 +746,7 @@ fn egui_blend_u8_slice_src_simd<S: Simd>(
 
     // dst first, as in egui_blend_chunks!
     for (dst, src) in dst.iter_mut().zip(srcs.pixels()) {
+        let src = if SWIZZLE { swizzle_rgba_bgra(src) } else { src };
         let src = match mul {
             Some(mul) => unorm_mult4x4_simd(simd, src, mul),
             None => src,
@@ -964,19 +989,19 @@ pub fn u8x4_to_vec4_255(v: &[u8; 4]) -> Vec4 {
 
 #[inline(always)]
 pub fn swizzle_rgba_bgra(a: [u8; 4]) -> [u8; 4] {
-    [a[2], a[1], a[0], a[3]]
+    // On a `u32`, for LLVM to vectorize the loops: it doesn't with the bytes one by one
+    let rgba = u32::from_le_bytes(a);
+    ((rgba & 0xff00_ff00) | (rgba.rotate_left(16) & 0x00ff_00ff)).to_le_bytes()
 }
 
-/// [`swizzle_rgba_bgra`] of each pixel. On `u32`s, for LLVM to vectorize the loop: it doesn't with the bytes one by one.
+/// [`swizzle_rgba_bgra`] of each pixel.
 #[inline(always)]
 pub fn swizzle_rgba_bgra_slice_simd<S: Simd>(simd: S, pixels: &mut [[u8; 4]]) {
     simd.vectorize(
         #[inline(always)]
         || {
             for pixel in pixels {
-                let rgba = u32::from_le_bytes(*pixel);
-                let bgra = (rgba & 0xff00_ff00) | (rgba.rotate_left(16) & 0x00ff_00ff);
-                *pixel = bgra.to_le_bytes();
+                *pixel = swizzle_rgba_bgra(*pixel);
             }
         },
     );
@@ -1082,11 +1107,8 @@ fn assert_matches_generic<S: Simd>(simd: S) {
             };
             let mut swizzled = src.clone();
             swizzle_rgba_bgra_slice_simd(simd, &mut swizzled);
-            assert!(
-                swizzled
-                    .into_iter()
-                    .eq(src.iter().map(|p| swizzle_rgba_bgra(*p)))
-            );
+            let expected: Vec<_> = src.iter().map(|&[r, g, b, a]| [b, g, r, a]).collect();
+            assert_eq!(swizzled, expected);
 
             let one = pseudo_random_pixels(&mut seed, 2);
             let [r, g, b, _] = one[0];
@@ -1100,6 +1122,17 @@ fn assert_matches_generic<S: Simd>(simd: S) {
                 egui_blend_u8_slice_tinted_simd(simd, &src, one[1], &mut a);
                 reference::egui_blend_u8_slice_tinted(&src, one[1], &mut b);
                 assert_eq!(a, b, "egui_blend_u8_slice_tinted n={n}");
+
+                for tint in [None, Some(one[1])] {
+                    let (mut a, mut b) = (dst.clone(), dst.clone());
+                    egui_blend_u8_slice_swizzled_simd(simd, &src, tint, &mut a);
+                    reference::egui_blend_u8_slice_tinted(
+                        &swizzled,
+                        tint.unwrap_or([255; 4]),
+                        &mut b,
+                    );
+                    assert_eq!(a, b, "egui_blend_u8_slice_swizzled n={n} {tint:?}");
+                }
 
                 let (mut a, mut b) = (dst.clone(), dst.clone());
                 let (mut sa, mut sb) = (stepper(), stepper());

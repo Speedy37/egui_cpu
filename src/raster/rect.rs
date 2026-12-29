@@ -4,8 +4,8 @@ use fearless_simd::Simd;
 use crate::{
     BufferMutRef, as_usize,
     color::{
-        egui_blend_u8_simd, egui_blend_u8_slice_one_src_simd, egui_blend_u8_slice_simd,
-        egui_blend_u8_slice_tinted_simd, unorm_mult4x4_simd,
+        egui_blend_u8_slice_one_src_simd, egui_blend_u8_slice_simd,
+        egui_blend_u8_slice_swizzled_simd, egui_blend_u8_slice_tinted_simd,
     },
     egui_texture::EguiTexture,
     math::i64vec2::I64Vec2,
@@ -113,25 +113,24 @@ fn draw_rect_impl<const VERT_COL_VARY: bool, const VERT_UVS_VARY: bool, const AL
             && ts_last.x < texture.fsize.x
             && ts_last.y < texture.fsize.y;
 
+        let tint = draw.const_vert_color_u8x4;
+
         if use_nearest_sampling && no_texture_wrap_or_overflow {
             // Can just directly blend the texture over the dst buffer, no need to sample with uv
             let min_uv = [ts_min.x as u32, ts_min.y as u32];
-            // unorm_mult(t, 255) == t, and images are often drawn with a white tint
-            let tint = draw.const_vert_color_u8x4;
             let texels = texture.texels();
             for (y, tex_row) in (min_y..max_y).zip(min_uv[1]..) {
                 let tex_row_start = tex_row * texture.width as u32;
                 let tex_start = tex_row_start + min_uv[0];
                 let tex_end = tex_start + max_x - min_x;
-
-                let dst = &mut buffer.get_mut_span(min_x, max_x, y);
                 let src = &texels[as_usize(tex_start)..as_usize(tex_end)];
-
-                if tint == [255; 4] {
-                    egui_blend_u8_slice_simd(simd, src, dst);
-                } else {
-                    egui_blend_u8_slice_tinted_simd(simd, src, tint, dst);
-                }
+                blend_texels(
+                    simd,
+                    texture,
+                    src,
+                    tint,
+                    buffer.get_mut_span(min_x, max_x, y),
+                );
             }
         } else {
             // There's overflow or can't use nearest. So we need to do full sample.
@@ -139,15 +138,35 @@ fn draw_rect_impl<const VERT_COL_VARY: bool, const VERT_UVS_VARY: bool, const AL
             // We don't have a fast path for that and are falling back to the more general solution below.
             // This would be (use_nearest_sampling && !no_texture_wrap_or_overflow) which at least never occurs in the
             // demo as far as I can tell
+            let mut texels = [[0; 4]; 64];
             for y in min_y..max_y {
-                let buf_y = y * buffer.stride;
-                for x in min_x..max_x {
-                    let tex_color = texture.sample_bilinear(simd, uv_at(x, y));
-                    let pixel = &mut buffer.data[as_usize(x + buf_y)];
-                    let src = unorm_mult4x4_simd(simd, draw.const_vert_color_u8x4, tex_color);
-                    *pixel = egui_blend_u8_simd(simd, src, *pixel);
+                let dst = buffer.get_mut_span(min_x, max_x, y);
+                for (dst, first_x) in dst.chunks_mut(64).zip((min_x..).step_by(64)) {
+                    let texels = &mut texels[..dst.len()];
+                    for (texel, x) in texels.iter_mut().zip(first_x..) {
+                        *texel = texture.sample_bilinear_texel(simd, uv_at(x, y));
+                    }
+                    blend_texels(simd, texture, texels, tint, dst);
                 }
             }
         }
     };
+}
+
+/// Draws a row of texels of the texture, in its order
+#[inline(always)]
+fn blend_texels(
+    simd: impl Simd,
+    texture: &EguiTexture,
+    texels: &[[u8; 4]],
+    tint: [u8; 4],
+    dst: &mut [[u8; 4]],
+) {
+    // unorm_mult(t, 255) == t, and images are often drawn with a white tint
+    let tint = (tint != [255; 4]).then_some(tint);
+    match tint {
+        _ if texture.swizzle => egui_blend_u8_slice_swizzled_simd(simd, texels, tint, dst),
+        Some(tint) => egui_blend_u8_slice_tinted_simd(simd, texels, tint, dst),
+        None => egui_blend_u8_slice_simd(simd, texels, dst),
+    }
 }

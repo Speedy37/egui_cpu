@@ -256,6 +256,7 @@ mod tests {
                 ColorFieldOrder::Rgba,
                 TextureOptions::default(),
                 &Arc::new(ColorImage::filled([1, 1], Color32::WHITE)),
+                true,
                 0,
             ),
         );

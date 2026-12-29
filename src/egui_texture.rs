@@ -4,19 +4,21 @@ use fearless_simd::{Level, Simd};
 
 use crate::{
     ColorFieldOrder,
-    color::{swizzle_rgba_bgra_slice_simd, u8x4_to_vec4_255, vec4_255_to_u8x4_simd},
+    color::{
+        swizzle_rgba_bgra, swizzle_rgba_bgra_slice_simd, u8x4_to_vec4_255, vec4_255_to_u8x4_simd,
+    },
 };
 
-/// From the order of egui to `field_order`
-fn convert(level: Level, field_order: ColorFieldOrder, pixels: &mut [[u8; 4]]) {
-    if matches!(field_order, ColorFieldOrder::Bgra) {
-        fearless_simd::dispatch!(level, simd => swizzle_rgba_bgra_slice_simd(simd, pixels));
-    }
+fn swizzle_slice(level: Level, pixels: &mut [[u8; 4]]) {
+    fearless_simd::dispatch!(level, simd => swizzle_rgba_bgra_slice_simd(simd, pixels));
 }
 
 pub struct EguiTexture {
-    /// In the order of the output, whatever `ColorImage` says: the one of egui if it is the same
     image: Arc<ColorImage>,
+    /// The red and blue of the pixels are to swap when drawing
+    pub swizzle: bool,
+    /// The image is a copy of the one of egui, with its red and blue swapped
+    swizzled: bool,
     // Common case: The default egui texture has the top-left corner pixel fully white.
     // https://github.com/emilk/egui/blob/c97c065a575ec6e657bb42872890a00d0fb391c1/crates/epaint/src/lib.rs#L92
     pub uv_zero_val: [u8; 4],
@@ -34,26 +36,29 @@ pub struct EguiTexture {
 }
 
 impl EguiTexture {
-    /// Shares the image if it already is in the `field_order`.
+    /// Shares the image, swizzled when it is drawn if the output is BGRA. Except the font atlas in BGRA, a swizzled copy:
+    /// text is the most of what is drawn, and egui keeps no reference to the atlas it gives.
     pub fn new(
         level: Level,
         field_order: ColorFieldOrder,
         options: TextureOptions,
         image: &Arc<ColorImage>,
+        is_font_atlas: bool,
         version: u64,
     ) -> EguiTexture {
         let size = image.resolution();
-        let image = match field_order {
-            ColorFieldOrder::Rgba => image.clone(),
-            ColorFieldOrder::Bgra => {
-                let mut image = ColorImage::clone(image);
-                convert(level, field_order, image.as_raw_mut().as_chunks_mut().0);
-                Arc::new(image)
-            }
-        };
+        let bgra = matches!(field_order, ColorFieldOrder::Bgra);
+        let swizzled = bgra && is_font_atlas;
+        let mut image = image.clone();
+        if swizzled {
+            let pixels = Arc::make_mut(&mut image).as_raw_mut().as_chunks_mut().0;
+            swizzle_slice(level, pixels);
+        }
         EguiTexture {
             uv_zero_val: image.pixels()[0].to_array(),
             image,
+            swizzle: bgra && !is_font_atlas,
+            swizzled,
             width_extent: size[0] as i32 - 1,
             height_extent: size[1] as i32 - 1,
             width: size[0],
@@ -65,13 +70,7 @@ impl EguiTexture {
     }
 
     /// Replaces the pixels from `pos` on. If the image is shared, it is copied first.
-    pub fn update(
-        &mut self,
-        level: Level,
-        field_order: ColorFieldOrder,
-        [x, y]: [usize; 2],
-        part: &ColorImage,
-    ) {
+    pub fn update(&mut self, level: Level, [x, y]: [usize; 2], part: &ColorImage) {
         let image = Arc::make_mut(&mut self.image);
         let pixels = image.as_raw_mut().as_chunks_mut().0;
         let width = part.width().max(1);
@@ -80,12 +79,14 @@ impl EguiTexture {
             let start = x + (y + row) * self.width;
             let dst = &mut pixels[start..start + width];
             dst.copy_from_slice(src);
-            convert(level, field_order, dst);
+            if self.swizzled {
+                swizzle_slice(level, dst);
+            }
         }
         self.uv_zero_val = pixels[0];
     }
 
-    /// The pixels, row by row
+    /// The pixels, row by row, to swizzle if `self.swizzle`
     pub fn texels(&self) -> &[[u8; 4]] {
         self.image.as_raw().as_chunks().0
     }
@@ -95,17 +96,34 @@ impl EguiTexture {
         self.image.pixels()[x as usize + y as usize * self.width].to_array()
     }
 
+    /// A pixel in the order of the output
+    #[inline(always)]
+    fn output(&self, pixel: [u8; 4]) -> [u8; 4] {
+        if self.swizzle {
+            swizzle_rgba_bgra(pixel)
+        } else {
+            pixel
+        }
+    }
+
     #[allow(dead_code)]
     pub fn sample_nearest(&self, uv: Vec2) -> [u8; 4] {
         let ss_x = ((uv.x * self.fsize.x) as i32).max(0).min(self.width_extent);
         let ss_y = ((uv.y * self.fsize.y) as i32)
             .max(0)
             .min(self.height_extent);
-        self.texel(ss_x, ss_y)
+        self.output(self.texel(ss_x, ss_y))
     }
 
+    /// In the order of the output
     #[inline(always)]
     pub fn sample_bilinear(&self, simd: impl Simd, uv: Vec2) -> [u8; 4] {
+        self.output(self.sample_bilinear_texel(simd, uv))
+    }
+
+    /// In the order of [`Self::texels`], to swizzle many at once
+    #[inline(always)]
+    pub fn sample_bilinear_texel(&self, simd: impl Simd, uv: Vec2) -> [u8; 4] {
         if uv == Vec2::ZERO {
             return self.uv_zero_val;
         }
@@ -176,31 +194,40 @@ impl EguiTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::swizzle_rgba_bgra;
     use egui::Color32;
 
     #[test]
-    fn image_is_shared_in_its_own_order_and_never_modified() {
+    fn image_is_shared_and_never_modified() {
         let level = Level::baseline();
         let [red, blue, green] = [Color32::RED, Color32::BLUE, Color32::GREEN];
-        for order in [ColorFieldOrder::Rgba, ColorFieldOrder::Bgra] {
+        for (order, is_font_atlas) in [
+            (ColorFieldOrder::Rgba, false),
+            (ColorFieldOrder::Rgba, true),
+            (ColorFieldOrder::Bgra, false),
+            (ColorFieldOrder::Bgra, true),
+        ] {
             let image = Arc::new(ColorImage::filled([3, 2], red));
-            let mut texture = EguiTexture::new(level, order, TextureOptions::NEAREST, &image, 0);
-            let shared = matches!(order, ColorFieldOrder::Rgba);
-            assert_eq!(Arc::ptr_eq(&texture.image, &image), shared);
+            let options = TextureOptions::NEAREST;
+            let mut texture = EguiTexture::new(level, order, options, &image, is_font_atlas, 0);
+            let bgra = matches!(order, ColorFieldOrder::Bgra);
+            assert_eq!(
+                Arc::ptr_eq(&texture.image, &image),
+                !(bgra && is_font_atlas)
+            );
 
-            texture.update(level, order, [0, 1], &ColorImage::filled([2, 1], blue));
-            texture.update(level, order, [0, 0], &ColorImage::filled([1, 1], green));
-            texture.update(level, order, [0, 0], &ColorImage::filled([0, 0], green));
-            let expected = [green, red, red, blue, blue, red].map(|c| {
-                if shared {
-                    c.to_array()
-                } else {
-                    swizzle_rgba_bgra(c.to_array())
-                }
+            texture.update(level, [0, 1], &ColorImage::filled([2, 1], blue));
+            texture.update(level, [0, 0], &ColorImage::filled([1, 1], green));
+            texture.update(level, [0, 0], &ColorImage::filled([0, 0], green));
+            let expected = [green, red, red, blue, blue, red].map(|color| {
+                let [r, g, b, a] = color.to_array();
+                if bgra { [b, g, r, a] } else { [r, g, b, a] }
             });
-            assert_eq!(texture.texels(), expected);
-            assert_eq!(texture.uv_zero_val, expected[0]);
+            let texels = texture.texels().iter().map(|texel| texture.output(*texel));
+            assert!(texels.eq(expected));
+            fearless_simd::dispatch!(level, simd => {
+                assert_eq!(texture.sample_bilinear(simd, Vec2::ZERO), expected[0]);
+                assert_eq!(texture.sample_bilinear(simd, vec2(0.5, 0.75)), expected[4]);
+            });
             assert!(image.pixels().iter().all(|p| *p == red));
         }
     }

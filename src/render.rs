@@ -407,16 +407,18 @@ mod tests {
     use super::*;
     use crate::ColorFieldOrder;
 
-    /// Whole images, alone or not in their mesh, drawn as rects and as triangles
+    /// Whole images, alone or not in their mesh, drawn as rects and as triangles, in RGBA and in BGRA
     #[test]
-    fn images_are_not_unflipped() {
+    fn images_are_not_unflipped_nor_red_and_blue_swapped() {
         const SIZE: usize = 8;
         let pixels = (0..SIZE * SIZE).map(|i| Color32::from_rgb(i as u8 * 3, 200 - i as u8, 70));
         let image = Arc::new(ColorImage::new([SIZE, SIZE], pixels.collect()));
         let level = Level::baseline();
         let options = TextureOptions::default();
-        let texture = EguiTexture::new(level, ColorFieldOrder::Rgba, options, &image, 0);
-        let textures = HashMap::from_iter([(TextureId::default(), texture)]);
+        let [rgba, bgra] = [ColorFieldOrder::Rgba, ColorFieldOrder::Bgra].map(|order| {
+            let texture = EguiTexture::new(level, order, options, &image, false, 0);
+            HashMap::from_iter([(TextureId::default(), texture)])
+        });
 
         let [a, b, c, d] = [[0, 0], [1, 0], [0, 1], [1, 1]];
         // As drawn, flipped in x, in y, in both, transposed, and rotated both ways
@@ -429,7 +431,9 @@ mod tests {
             [c, a, d, b],
             [b, d, a, c],
         ];
-        for scale in [1, 3] {
+        // The tint is the same in both orders
+        let tints = [Color32::WHITE, Color32::from_rgb(150, 220, 150)];
+        for (scale, tint) in [(1, tints[0]), (1, tints[1]), (3, tints[0]), (3, tints[1])] {
             for uvs in corners {
                 for quads in [1, 2] {
                     let size = SIZE * scale;
@@ -439,7 +443,7 @@ mod tests {
                         let min = pos2((quad * size) as f32, 0.0);
                         let rect = Rect::from_min_size(min, egui::Vec2::splat(size as f32));
                         let first = mesh.vertices.len();
-                        mesh.add_rect_with_uv(rect, Rect::ZERO, Color32::WHITE);
+                        mesh.add_rect_with_uv(rect, Rect::ZERO, tint);
                         for vertex in &mut mesh.vertices[first..] {
                             let right = usize::from(vertex.pos.x > min.x);
                             let bottom = usize::from(vertex.pos.y > min.y);
@@ -447,11 +451,11 @@ mod tests {
                             vertex.uv = pos2(u as f32, v as f32);
                         }
                     }
-                    let draw = |as_rects| -> Vec<[u8; 4]> {
+                    let draw = |textures, as_rects| -> Vec<[u8; 4]> {
                         let mut pixels = vec![[0; 4]; width * height];
                         draw_egui_mesh(
                             level,
-                            &textures,
+                            textures,
                             &mut BufferMutRef::new(&mut pixels, width as u32, height as u32),
                             &Rect::EVERYTHING,
                             &mesh,
@@ -463,12 +467,17 @@ mod tests {
                         );
                         pixels
                     };
-                    let (rects, triangles) = (draw(true), draw(false));
+                    let (rects, triangles) = (draw(&rgba, true), draw(&rgba, false));
                     let max_diff = (rects.as_flattened().iter())
                         .zip(triangles.as_flattened())
                         .map(|(a, b)| a.abs_diff(*b))
                         .max();
                     assert!(max_diff <= Some(1), "{max_diff:?} {scale} {uvs:?} {quads}");
+                    for (as_rects, expected) in [(true, rects), (false, triangles)] {
+                        let expected: Vec<_> =
+                            expected.iter().map(|&[r, g, b, a]| [b, g, r, a]).collect();
+                        assert_eq!(draw(&bgra, as_rects), expected, "{scale} {uvs:?} {quads}");
+                    }
                 }
             }
         }

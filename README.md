@@ -18,8 +18,7 @@ What it takes to draw this frame on an AMD Ryzen 9 5950X, in 1080p as above, and
 
 - `rayon` uses up to 4 threads.
 - The times are those of `Renderer::render`: neither the layout by egui nor showing the image in a window are included.
-- The memory is mostly the font atlas of egui, copied. Its images are copied too, unless you draw in RGBA, the order of
-  egui: then they are shared with it.
+- The memory is mostly a copy of the font atlas of egui. The images are shared with it, not copied.
 - The buffer drawn in is not included: 8.3 MB in 1080p, 33.2 MB in 4K. The renderer keeps a second one if yours doesn't
   have the last frame (`BufferState::Unknown` and `Blend`).
 
