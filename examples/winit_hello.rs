@@ -10,14 +10,12 @@ impl EguiApp {
 }
 
 impl egui_cpu::App for EguiApp {
-    fn update(&mut self, ctx: &egui::Context, backend: &mut Backend) {
-        ctx.root_ui(|ui| {
-            let last_frame_time = backend.last_frame_time().unwrap_or_default();
+    fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
+        let last_frame_time = backend.last_frame_time().unwrap_or_default();
 
-            ui.label("Hello World!");
-            ui.label(format!("Frame Time {}ns", last_frame_time.as_nanos()));
-            ui.label(format!("Frame Time {}ms", last_frame_time.as_millis()));
-        });
+        ui.label("Hello World!");
+        ui.label(format!("Frame Time {}ns", last_frame_time.as_nanos()));
+        ui.label(format!("Frame Time {}ms", last_frame_time.as_millis()));
     }
 }
 

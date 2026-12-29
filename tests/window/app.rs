@@ -52,7 +52,8 @@ struct App {
 }
 
 impl egui_cpu::App for App {
-    fn update(&mut self, ctx: &Context, _: &mut Backend) {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut Backend) {
+        let ctx = ui.ctx();
         // The commands and the image are in pixels.
         ctx.set_pixels_per_point(1.0);
         // It is for the next frame.
@@ -66,21 +67,15 @@ impl egui_cpu::App for App {
             });
         }
         let color = |[r, g, b, a]: [u8; 4]| Color32::from_rgba_unmultiplied(r, g, b, a);
-        ctx.root_ui(|ui| {
-            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(SIZE[0] as f32, SIZE[1] as f32));
-            let painter = ui.ctx().layer_painter(egui::LayerId::background());
-            painter.rect_filled(rect, 0.0, color(self.look.lock().unwrap().color));
-            if !self.plain {
-                for (align, corner) in CORNERS {
-                    let size = vec2(CORNER as f32, CORNER as f32);
-                    painter.rect_filled(
-                        align.align_size_within_rect(size, rect),
-                        0.0,
-                        color(corner),
-                    );
-                }
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(SIZE[0] as f32, SIZE[1] as f32));
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        painter.rect_filled(rect, 0.0, color(self.look.lock().unwrap().color));
+        if !self.plain {
+            for (align, corner) in CORNERS {
+                let size = vec2(CORNER as f32, CORNER as f32);
+                painter.rect_filled(align.align_size_within_rect(size, rect), 0.0, color(corner));
             }
-        });
+        }
     }
 }
 

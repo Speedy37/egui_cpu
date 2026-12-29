@@ -175,7 +175,7 @@ impl EguiApp {
         }
     }
 
-    fn update(&mut self, ui: &mut egui::Ui) {
+    fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
         if self.cancel_close && ctx.input(|i| i.viewport().close_requested()) {
             self.closes_cancelled += 1;
@@ -376,13 +376,13 @@ impl EguiApp {
 
 impl eframe::App for EguiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
-        EguiApp::update(self, ui);
+        self.show(ui);
     }
 }
 
 impl egui_cpu::App for EguiApp {
-    fn update(&mut self, ctx: &Context, _backend: &mut Backend) {
-        ctx.root_ui(|ui| EguiApp::update(self, ui));
+    fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut Backend) {
+        self.show(ui);
     }
 
     fn on_exit(&mut self, _ctx: &Context) {

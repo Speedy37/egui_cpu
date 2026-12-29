@@ -39,10 +39,8 @@
 //!    }
 //!
 //!    impl egui_cpu::App for EguiApp {
-//!        fn update(&mut self, ctx: &egui::Context, _backend: &mut Backend) {
-//!            ctx.root_ui(|ui| {
-//!                ui.label("Hello World!");
-//!            });
+//!        fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut Backend) {
+//!            ui.label("Hello World!");
 //!        }
 //!    }
 //!

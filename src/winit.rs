@@ -603,9 +603,9 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         // Those asked for by the previous frames, this one asking for the next one.
         let screenshots = mem::take(&mut self.screenshots);
 
-        let mut full_output = self.egui_context.run_pass(raw_input, |ctx| {
-            self.egui_app.update(
-                ctx,
+        let mut full_output = self.egui_context.run_ui(raw_input, |ui| {
+            self.egui_app.ui(
+                ui,
                 &mut Backend {
                     last_frame_time: self.last_frame_time,
                     #[cfg(feature = "raster_stats")]
@@ -833,17 +833,13 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 /// }
 ///
 /// impl App for MyApp {
-///     fn update(&mut self, ctx: &egui::Context, backend: &mut Backend) {
-///
-///        ctx.root_ui(|ui| {
-///        ui.label(format!(
-///           "Frame Time {}ms",
-///            backend.last_frame_time().unwrap_or_default().as_millis()
+///     fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
+///         ui.label(format!(
+///             "Frame Time {}ms",
+///             backend.last_frame_time().unwrap_or_default().as_millis()
 ///         ));
-///     });
-///    }
+///     }
 /// }
-///
 /// ```
 pub struct Backend {
     last_frame_time: Option<Duration>,
@@ -870,12 +866,16 @@ impl Backend {
 pub trait App {
     /// Called for each frame, to show the UI.
     ///
+    /// `ui` covers the whole window, without margin nor background: use [`egui::CentralPanel`] to have them.
+    /// Its [`Context`] is `ui.ctx()`, that can be cloned, to call [`Context::request_repaint`] from another thread
+    /// for example.
+    ///
     /// When the window is asked to close, by the user or by [`ViewportCommand::Close`], one more frame runs with
-    /// [`ViewportInfo::close_requested`] set (`ctx.input(|i| i.viewport().close_requested())`).
+    /// [`ViewportInfo::close_requested`] set (`ui.input(|i| i.viewport().close_requested())`).
     /// Send [`ViewportCommand::CancelClose`] in that frame to keep the window open.
     ///
     /// It is also called while the window is hidden or minimized, at most 10 times per second.
-    fn update(&mut self, ctx: &Context, backend: &mut Backend);
+    fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend);
 
     /// Called once, when the window closes, after its last frame.
     fn on_exit(&mut self, _ctx: &Context) {}

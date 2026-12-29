@@ -19,7 +19,7 @@ impl EguiApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui) {
+    fn show(&mut self, ui: &mut egui::Ui) {
         self.demo.ui(ui);
 
         egui::Window::new("Color Test").show(&ui.ctx().clone(), |ui| {
@@ -32,30 +32,29 @@ impl EguiApp {
 
 impl eframe::App for EguiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        EguiApp::ui(self, ui);
+        self.show(ui);
     }
 }
 
 impl egui_cpu::App for EguiApp {
-    fn update(&mut self, ctx: &egui::Context, backend: &mut Backend) {
-        ctx.root_ui(|ui| {
-            self.ui(ui);
+    fn ui(&mut self, ui: &mut egui::Ui, backend: &mut Backend) {
+        self.show(ui);
 
-            #[cfg(feature = "raster_stats")]
-            egui::Window::new("Stats").show(ctx, |ui| {
-                backend.display_stats(ui);
-            });
-
-            if self.frame_times.len() < 100 {
-                self.frame_times
-                    .push(backend.last_frame_time().unwrap_or_default().as_secs_f32());
-            } else {
-                let avg =
-                    (self.frame_times.iter().sum::<f32>() / self.frame_times.len() as f32) * 1000.0;
-                ctx.send_viewport_cmd(ViewportCommand::Title(format!("Frame Time {avg:.2}ms")));
-                self.frame_times.clear();
-            }
+        #[cfg(feature = "raster_stats")]
+        egui::Window::new("Stats").show(&ui.ctx().clone(), |ui| {
+            backend.display_stats(ui);
         });
+
+        if self.frame_times.len() < 100 {
+            self.frame_times
+                .push(backend.last_frame_time().unwrap_or_default().as_secs_f32());
+        } else {
+            let avg =
+                (self.frame_times.iter().sum::<f32>() / self.frame_times.len() as f32) * 1000.0;
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::Title(format!("Frame Time {avg:.2}ms")));
+            self.frame_times.clear();
+        }
     }
 }
 
