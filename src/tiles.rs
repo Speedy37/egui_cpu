@@ -33,6 +33,33 @@ struct Command {
     item: JobItem,
 }
 
+impl Command {
+    /// The tiles whose pixels are all replaced by an opaque box: their min x and y, and their end.
+    fn covered_tiles(&self, canvas: DirtyRect) -> Option<[u32; 4]> {
+        let JobItem::Box(shape) = &self.item else {
+            return None;
+        };
+        let opaque = shape.opaque_rect()?;
+        // The pixels whose center is in it. Those of `rect` are clipped.
+        let min = |rect: u32, opaque: f32| rect.max((opaque - 0.5).ceil() as u32);
+        let max = |rect: u32, opaque: f32| rect.min((opaque + 0.5).floor() as u32);
+        let first_tile = |min: u32| min.div_ceil(TILE_SIZE);
+        // The last tiles possibly end at the canvas.
+        let end_tile = |max: u32, canvas: u32| {
+            if max == canvas {
+                max.div_ceil(TILE_SIZE)
+            } else {
+                max / TILE_SIZE
+            }
+        };
+        let min_x = first_tile(min(self.rect.min_x, opaque.min.x));
+        let min_y = first_tile(min(self.rect.min_y, opaque.min.y));
+        let max_x = end_tile(max(self.rect.max_x, opaque.max.x), canvas.max_x);
+        let max_y = end_tile(max(self.rect.max_y, opaque.max.y), canvas.max_y);
+        (min_x < max_x && min_y < max_y).then_some([min_x, min_y, max_x, max_y])
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TileRender {
     commands: Vec<Command>,
@@ -44,6 +71,8 @@ pub(crate) struct TileRender {
     last_hashes: Vec<u64>,
     /// The tiles to draw, row by row
     dirty: Vec<bool>,
+    /// The tiles entirely under an opaque box: what they contained doesn't matter.
+    covered: Vec<bool>,
     tiles_wide: u32,
 }
 
@@ -106,6 +135,18 @@ impl TileRender {
             }
         }
 
+        self.covered.clear();
+        self.covered.resize(self.hashes.len(), false);
+        for command in &self.commands {
+            let Some([min_x, min_y, max_x, max_y]) = command.covered_tiles(canvas) else {
+                continue;
+            };
+            for tile_y in min_y..max_y {
+                let row = tile_y * self.tiles_wide;
+                self.covered[as_usize(row + min_x)..as_usize(row + max_x)].fill(true);
+            }
+        }
+
         let size = [canvas.max_x, canvas.max_y];
         self.dirty.clear();
         if redraw_all || self.size != size {
@@ -140,34 +181,44 @@ impl TileRender {
         }
     }
 
+    /// The runs of tiles of a row for which `filter` is true, given their index.
+    fn runs(
+        &self,
+        canvas: DirtyRect,
+        tile_y: u32,
+        filter: impl Fn(usize) -> bool,
+    ) -> impl Iterator<Item = DirtyRect> {
+        let row = tile_y * self.tiles_wide;
+        let mut tile_x = 0;
+        core::iter::from_fn(move || {
+            let matches = |tile_x: &u32| filter(as_usize(row + tile_x));
+            let start = (tile_x..self.tiles_wide).find(matches)?;
+            tile_x = (start..self.tiles_wide)
+                .find(|tile_x| !matches(tile_x))
+                .unwrap_or(self.tiles_wide);
+            Some(DirtyRect {
+                min_x: start * TILE_SIZE,
+                min_y: tile_y * TILE_SIZE,
+                max_x: (tile_x * TILE_SIZE).min(canvas.max_x),
+                max_y: ((tile_y + 1) * TILE_SIZE).min(canvas.max_y),
+            })
+        })
+    }
+
     /// The dirty tiles, as rects that don't overlap: the runs of each row, merged with the same one of the row above.
     fn dirty_rects(&self, canvas: DirtyRect) -> Vec<DirtyRect> {
         let mut rects: Vec<DirtyRect> = Vec::new();
         // Those that end at the row above
         let mut above = 0..0;
-        for (tile_y, row) in (0..).zip(self.dirty.chunks_exact(as_usize(self.tiles_wide))) {
-            let min_y = tile_y * TILE_SIZE;
-            let max_y = (min_y + TILE_SIZE).min(canvas.max_y);
+        for tile_y in 0..canvas.max_y.div_ceil(TILE_SIZE) {
             let row_start = rects.len();
-            let mut tile_x = 0;
-            for run in row.chunk_by(|a, b| a == b) {
-                let min_x = tile_x * TILE_SIZE;
-                tile_x += run.len() as u32;
-                if !run[0] {
-                    continue;
-                }
-                rects.push(DirtyRect {
-                    min_x,
-                    min_y,
-                    max_x: (tile_x * TILE_SIZE).min(canvas.max_x),
-                    max_y,
-                });
-            }
+            rects.extend(self.runs(canvas, tile_y, |tile| self.dirty[tile]));
             let same_runs = rects[above.clone()]
                 .iter()
                 .map(|r| (r.min_x, r.max_x))
                 .eq(rects[row_start..].iter().map(|r| (r.min_x, r.max_x)));
             if same_runs {
+                let max_y = ((tile_y + 1) * TILE_SIZE).min(canvas.max_y);
                 rects.truncate(row_start);
                 for rect in &mut rects[above.clone()] {
                     rect.max_y = max_y;
@@ -179,6 +230,7 @@ impl TileRender {
         rects
     }
 
+    /// Draws the dirty tiles, a row at a time for its pixels to stay in the cache of the CPU from an item to the next.
     pub fn draw(
         &self,
         inner: &RendererInner,
@@ -186,49 +238,46 @@ impl TileRender {
         canvas: DirtyRect,
         is_new_zeroed: bool,
     ) {
-        let rects = self.dirty_rects(canvas);
+        let (width, stride) = (buffer.width, buffer.stride);
+        let rows = buffer
+            .data
+            .chunks_mut(as_usize(stride * TILE_SIZE))
+            .zip(self.dirty.chunks_exact(as_usize(self.tiles_wide)))
+            .zip(0u32..)
+            // Only those with something to draw
+            .filter(|((_, dirty), _)| dirty.contains(&true))
+            .map(|((data, _), tile_y)| (data, tile_y));
+        let draw_row = |(data, tile_y): (&mut [[u8; 4]], u32)| {
+            let height = TILE_SIZE.min(canvas.max_y - tile_y * TILE_SIZE);
+            let buffer = &mut BufferMutRef::with_stride(data, width, height, stride);
+            if !is_new_zeroed {
+                let to_clear = |tile: usize| self.dirty[tile] && !self.covered[tile];
+                for rect in self.runs(canvas, tile_y, to_clear) {
+                    buffer.clear_rect(DirtyRect {
+                        min_y: 0,
+                        max_y: rect.max_y - rect.min_y,
+                        ..rect
+                    });
+                }
+            }
+            for rect in self.runs(canvas, tile_y, |tile| self.dirty[tile]) {
+                self.draw_rect(inner, buffer, rect);
+            }
+        };
+
         #[cfg(feature = "rayon")]
         {
             let dirty_tiles = self.dirty.iter().filter(|dirty| **dirty).count();
             if dirty_tiles >= MIN_PARALLEL_TILES {
-                let (width, stride) = (buffer.width, buffer.stride);
-                // Only the bands with something to draw
-                let bands: Vec<_> = buffer
-                    .data
-                    .chunks_mut(as_usize(stride * TILE_SIZE))
-                    .zip(0u32..)
-                    .filter_map(|(data, band)| {
-                        let min_y = band * TILE_SIZE;
-                        // The last row possibly ends at `width`
-                        let height = (data.len() as u32).div_ceil(stride);
-                        let rect = DirtyRect {
-                            min_x: 0,
-                            min_y,
-                            max_x: width,
-                            max_y: (min_y + height).min(canvas.max_y),
-                        };
-                        (rect.min_y < rect.max_y && rects.iter().any(|r| r.intersects(rect)))
-                            .then_some((data, height, rect))
-                    })
-                    .collect();
-                let draw_band = |(data, height, band): (&mut [[u8; 4]], u32, DirtyRect)| {
-                    let buffer = &mut BufferMutRef::with_stride(data, width, height, stride);
-                    for rect in &rects {
-                        if rect.intersects(band)
-                            && let Some(rect) = rect.intersection(band)
-                        {
-                            self.draw_rect(inner, buffer, band.min_y, rect, is_new_zeroed);
-                        }
-                    }
-                };
-                // A few jobs taking the bands in turns, to not wake all the threads
-                let jobs = MAX_JOBS.min(bands.len());
-                let bands = egui::mutex::Mutex::new(bands.into_iter());
+                let rows: Vec<_> = rows.collect();
+                // A few jobs taking the rows in turns, to not wake all the threads
+                let jobs = MAX_JOBS.min(rows.len());
+                let rows = egui::mutex::Mutex::new(rows.into_iter());
                 let work = || {
                     loop {
-                        let band = bands.lock().next();
-                        let Some(band) = band else { break };
-                        draw_band(band);
+                        let row = rows.lock().next();
+                        let Some(row) = row else { break };
+                        draw_row(row);
                     }
                 };
                 rayon::in_place_scope(|scope| {
@@ -240,28 +289,12 @@ impl TileRender {
                 return;
             }
         }
-        for rect in rects {
-            self.draw_rect(inner, buffer, 0, rect, is_new_zeroed);
-        }
+        rows.for_each(draw_row);
     }
 
-    /// Draws a rect of the canvas in a buffer starting at its row `min_y`.
-    fn draw_rect(
-        &self,
-        inner: &RendererInner,
-        buffer: &mut BufferMutRef,
-        min_y: u32,
-        dirty: DirtyRect,
-        is_new_zeroed: bool,
-    ) {
-        let offset = Vec2::new(0.0, -(min_y as f32));
-        if !is_new_zeroed {
-            buffer.clear_rect(DirtyRect {
-                min_y: dirty.min_y - min_y,
-                max_y: dirty.max_y - min_y,
-                ..dirty
-            });
-        }
+    /// Draws a rect of the canvas in a buffer starting at its first row.
+    fn draw_rect(&self, inner: &RendererInner, buffer: &mut BufferMutRef, dirty: DirtyRect) {
+        let offset = Vec2::new(0.0, -(dirty.min_y as f32));
         for command in &self.commands {
             if !command.rect.intersects(dirty) {
                 continue;

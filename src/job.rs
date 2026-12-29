@@ -61,7 +61,7 @@ impl BoxShape {
     }
 
     /// The rect it fully covers with an opaque color: the pixels with a center inside are overwritten
-    fn opaque_rect(&self) -> Option<Rect> {
+    pub fn opaque_rect(&self) -> Option<Rect> {
         let (rect, mut corner_radius) =
             if self.fill.a() == 255 && (self.stroke_width <= 0.0 || self.stroke.a() == 255) {
                 (self.rect, self.corner_radius)

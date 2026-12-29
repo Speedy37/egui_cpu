@@ -83,10 +83,12 @@ impl Item {
             5 => Kind::Image(rng.below(2)),
             _ => Kind::Gradient(rng.color()),
         };
+        // The large ones cover whole tiles.
+        let max_size = if rng.one_in(4) { 220 } else { 90 };
         Self {
             kind,
             pos: random_pos(rng),
-            size: vec2(rng.coord(1, 90), rng.coord(1, 90)),
+            size: vec2(rng.coord(1, max_size), rng.coord(1, max_size)),
             color: rng.color(),
             clip: random_clip(rng),
         }
