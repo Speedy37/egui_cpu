@@ -1,19 +1,16 @@
 use alloc::sync::Arc;
-use egui::{Color32, ColorImage, TextureFilter, TextureOptions, Vec2, vec2};
-use fearless_simd::Simd;
+use egui::{ColorImage, TextureFilter, TextureOptions, Vec2, vec2};
+use fearless_simd::{Level, Simd};
 
 use crate::{
     ColorFieldOrder,
-    color::{swizzle_rgba_bgra, u8x4_to_vec4_255, vec4_255_to_u8x4_simd},
+    color::{swizzle_rgba_bgra_slice_simd, u8x4_to_vec4_255, vec4_255_to_u8x4_simd},
 };
 
-fn to_order(field_order: ColorFieldOrder, color: Color32) -> Color32 {
-    match field_order {
-        ColorFieldOrder::Rgba => color,
-        ColorFieldOrder::Bgra => {
-            let [r, g, b, a] = swizzle_rgba_bgra(color.to_array());
-            Color32::from_rgba_premultiplied(r, g, b, a)
-        }
+/// From the order of egui to `field_order`
+fn convert(level: Level, field_order: ColorFieldOrder, pixels: &mut [[u8; 4]]) {
+    if matches!(field_order, ColorFieldOrder::Bgra) {
+        fearless_simd::dispatch!(level, simd => swizzle_rgba_bgra_slice_simd(simd, pixels));
     }
 }
 
@@ -39,6 +36,7 @@ pub struct EguiTexture {
 impl EguiTexture {
     /// Shares the image if it already is in the `field_order`.
     pub fn new(
+        level: Level,
         field_order: ColorFieldOrder,
         options: TextureOptions,
         image: &Arc<ColorImage>,
@@ -48,8 +46,9 @@ impl EguiTexture {
         let image = match field_order {
             ColorFieldOrder::Rgba => image.clone(),
             ColorFieldOrder::Bgra => {
-                let pixels = image.pixels().iter().map(|p| to_order(field_order, *p));
-                Arc::new(ColorImage::new(size, pixels.collect()))
+                let mut image = ColorImage::clone(image);
+                convert(level, field_order, image.as_raw_mut().as_chunks_mut().0);
+                Arc::new(image)
             }
         };
         EguiTexture {
@@ -66,16 +65,24 @@ impl EguiTexture {
     }
 
     /// Replaces the pixels from `pos` on. If the image is shared, it is copied first.
-    pub fn update(&mut self, field_order: ColorFieldOrder, [x, y]: [usize; 2], part: &ColorImage) {
-        let pixels = Arc::make_mut(&mut self.image).pixels_mut();
+    pub fn update(
+        &mut self,
+        level: Level,
+        field_order: ColorFieldOrder,
+        [x, y]: [usize; 2],
+        part: &ColorImage,
+    ) {
+        let image = Arc::make_mut(&mut self.image);
+        let pixels = image.as_raw_mut().as_chunks_mut().0;
         let width = part.width().max(1);
-        for (row, src) in part.pixels().chunks_exact(width).enumerate() {
+        let rows = part.as_raw().as_chunks().0.chunks_exact(width);
+        for (row, src) in rows.enumerate() {
             let start = x + (y + row) * self.width;
-            for (dst, src) in pixels[start..start + width].iter_mut().zip(src) {
-                *dst = to_order(field_order, *src);
-            }
+            let dst = &mut pixels[start..start + width];
+            dst.copy_from_slice(src);
+            convert(level, field_order, dst);
         }
-        self.uv_zero_val = pixels[0].to_array();
+        self.uv_zero_val = pixels[0];
     }
 
     /// The pixels, row by row
@@ -169,21 +176,29 @@ impl EguiTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::swizzle_rgba_bgra;
+    use egui::Color32;
 
     #[test]
     fn image_is_shared_in_its_own_order_and_never_modified() {
+        let level = Level::baseline();
         let [red, blue, green] = [Color32::RED, Color32::BLUE, Color32::GREEN];
         for order in [ColorFieldOrder::Rgba, ColorFieldOrder::Bgra] {
             let image = Arc::new(ColorImage::filled([3, 2], red));
-            let mut texture = EguiTexture::new(order, TextureOptions::NEAREST, &image, 0);
+            let mut texture = EguiTexture::new(level, order, TextureOptions::NEAREST, &image, 0);
             let shared = matches!(order, ColorFieldOrder::Rgba);
             assert_eq!(Arc::ptr_eq(&texture.image, &image), shared);
 
-            texture.update(order, [0, 1], &ColorImage::filled([2, 1], blue));
-            texture.update(order, [0, 0], &ColorImage::filled([1, 1], green));
-            texture.update(order, [0, 0], &ColorImage::filled([0, 0], green));
-            let expected =
-                [green, red, red, blue, blue, red].map(|c| to_order(order, c).to_array());
+            texture.update(level, order, [0, 1], &ColorImage::filled([2, 1], blue));
+            texture.update(level, order, [0, 0], &ColorImage::filled([1, 1], green));
+            texture.update(level, order, [0, 0], &ColorImage::filled([0, 0], green));
+            let expected = [green, red, red, blue, blue, red].map(|c| {
+                if shared {
+                    c.to_array()
+                } else {
+                    swizzle_rgba_bgra(c.to_array())
+                }
+            });
             assert_eq!(texture.texels(), expected);
             assert_eq!(texture.uv_zero_val, expected[0]);
             assert!(image.pixels().iter().all(|p| *p == red));

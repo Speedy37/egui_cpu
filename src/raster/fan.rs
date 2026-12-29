@@ -249,6 +249,7 @@ mod tests {
         textures.insert(
             TextureId::default(),
             EguiTexture::new(
+                fearless_simd::Level::baseline(),
                 ColorFieldOrder::Rgba,
                 TextureOptions::default(),
                 &Arc::new(ColorImage::filled([1, 1], Color32::WHITE)),

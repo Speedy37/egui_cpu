@@ -967,6 +967,21 @@ pub fn swizzle_rgba_bgra(a: [u8; 4]) -> [u8; 4] {
     [a[2], a[1], a[0], a[3]]
 }
 
+/// [`swizzle_rgba_bgra`] of each pixel. On `u32`s, for LLVM to vectorize the loop: it doesn't with the bytes one by one.
+#[inline(always)]
+pub fn swizzle_rgba_bgra_slice_simd<S: Simd>(simd: S, pixels: &mut [[u8; 4]]) {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            for pixel in pixels {
+                let rgba = u32::from_le_bytes(*pixel);
+                let bgra = (rgba & 0xff00_ff00) | (rgba.rotate_left(16) & 0x00ff_00ff);
+                *pixel = bgra.to_le_bytes();
+            }
+        },
+    );
+}
+
 /// Checks that the `_simd` functions give exactly the same results as [`reference`] on pseudo random data,
 /// for every slice length up to 40 so that all the SIMD loop tails are covered.
 #[cfg(test)]
@@ -1065,6 +1080,14 @@ fn assert_matches_generic<S: Simd>(simd: S) {
                 row: Vec4::ZERO,
                 attr: start,
             };
+            let mut swizzled = src.clone();
+            swizzle_rgba_bgra_slice_simd(simd, &mut swizzled);
+            assert!(
+                swizzled
+                    .into_iter()
+                    .eq(src.iter().map(|p| swizzle_rgba_bgra(*p)))
+            );
+
             let one = pseudo_random_pixels(&mut seed, 2);
             let [r, g, b, _] = one[0];
             for one_src in [one[0], [r, g, b, 0], [r, g, b, 255], [255; 4]] {

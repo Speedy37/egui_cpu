@@ -731,11 +731,16 @@ impl RendererInner {
                         if *id != egui::TextureId::default() {
                             texture.version = version;
                         }
-                        texture.update(self.output_field_order, pos, image);
+                        texture.update(self.simd_level, self.output_field_order, pos, image);
                     }
                 } else {
-                    let new_texture =
-                        EguiTexture::new(self.output_field_order, delta.options, image, version);
+                    let new_texture = EguiTexture::new(
+                        self.simd_level,
+                        self.output_field_order,
+                        delta.options,
+                        image,
+                        version,
+                    );
                     self.textures.insert(*id, new_texture);
                 }
             }
