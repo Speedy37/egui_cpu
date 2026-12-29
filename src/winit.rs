@@ -18,6 +18,7 @@ use std::vec::Vec;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 /// Errors that can occur when running an app with winit.
@@ -144,6 +145,12 @@ struct RunningEguiAppState<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiA
     visible: bool,
     /// The fullscreen mode to restore once the window is visible again: it leaves it to be hidden.
     hidden_fullscreen: Option<Fullscreen>,
+    /// Whether the next `RedrawRequested` was asked for.
+    redraw_requested: bool,
+    /// Whether the window lost the pixels it was showing: the next drawn frame shows them all.
+    pixels_lost: bool,
+    /// When to show all the pixels again, after the window was shown, see [`SHOWN_DELAY`].
+    show_all_at: Option<Instant>,
     /// Whether the alpha of the window is ignored
     opaque: bool,
     /// To complete with the next frame
@@ -178,8 +185,22 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             .take()
             .unwrap_or(true);
 
-        let window =
-            egui_winit::create_window(&self.egui_context, elwt, &self.config.viewport_builder);
+        let builder = &self.config.viewport_builder;
+        let attributes = egui_winit::apply_monitor_to_window_attributes(
+            egui_winit::create_winit_window_attributes(&self.egui_context, builder.clone()),
+            builder,
+            elwt,
+        );
+        // Without it, a transparent window is blended over an opaque one.
+        #[cfg(windows)]
+        let attributes =
+            winit::platform::windows::WindowAttributesExtWindows::with_no_redirection_bitmap(
+                attributes,
+                builder.transparent.unwrap_or(false),
+            );
+        let window = elwt.create_window(attributes).inspect(|window| {
+            egui_winit::apply_viewport_builder_to_window(&self.egui_context, window, builder);
+        });
 
         self.config.viewport_builder.resizable = Some(resizable);
 
@@ -263,6 +284,9 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             viewport_info,
             visible,
             hidden_fullscreen,
+            redraw_requested: false,
+            pixels_lost: false,
+            show_all_at: X11_OR_WAYLAND.then(|| Instant::now() + SHOWN_DELAY),
             // Nothing else asks for the first frame of a hidden window.
             repaint_at: Some(Instant::now()),
             last_frame_end: Instant::now(),
@@ -404,7 +428,7 @@ impl<EguiApp: App, InitSurface: FnMut(Context) -> EguiApp> ApplicationHandler<Us
             Self::Running(state) => {
                 if let Err(e) = state.about_to_wait(event_loop) {
                     *self = Self::Dead(Some(e));
-                    event_loop.exit();
+                    exit_now(event_loop);
                 }
             }
             Self::Dead(_) => {
@@ -455,6 +479,11 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         self.repaint_at = Some(self.repaint_at.map_or(when, |at| at.min(when)));
     }
 
+    fn request_redraw(&mut self) {
+        self.redraw_requested = true;
+        self.window.request_redraw();
+    }
+
     /// Whether the window is not on screen: such a window may never get a `RedrawRequested`, on Windows for example.
     fn is_hidden(&self) -> bool {
         !self.visible || self.window.is_minimized() == Some(true)
@@ -476,7 +505,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             }
         } else if is_due(self.repaint_at) {
             self.repaint_at = None;
-            self.window.request_redraw();
+            self.request_redraw();
         }
 
         if let Some(at) = self.repaint_at {
@@ -498,7 +527,14 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         }
 
         match event {
-            WindowEvent::RedrawRequested => self.run_frame(elwt),
+            WindowEvent::RedrawRequested => {
+                // X11 without a compositor asks for a redraw when it lost the pixels that were covered.
+                if X11_OR_WAYLAND && !self.redraw_requested {
+                    self.pixels_lost = true;
+                }
+                self.redraw_requested = false;
+                self.run_frame(elwt)
+            }
             WindowEvent::CloseRequested => {
                 // The app can cancel it in this frame.
                 self.viewport_info.events.push(ViewportEvent::Close);
@@ -507,12 +543,17 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             _ => {
                 if let WindowEvent::Occluded(occluded) = event {
                     self.viewport_info.occluded = Some(occluded);
+                    if !occluded {
+                        // X11 loses what is drawn between `set_visible` and this event.
+                        self.pixels_lost = true;
+                        self.repaint_before(Instant::now());
+                    }
                 }
 
                 let response = self.egui_winit.on_window_event(&self.window, &event);
                 if response.repaint {
                     // Redraw when egui says it's necessary (e.g., mouse move, key press):
-                    self.window.request_redraw();
+                    self.request_redraw();
                     // `about_to_wait` runs the frame of a hidden window
                     self.repaint_before(Instant::now());
                 }
@@ -527,6 +568,15 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
 
         // This frame asks again if it needs another one.
         self.repaint_at = None;
+
+        if let Some(at) = self.show_all_at {
+            if at <= start {
+                self.show_all_at = None;
+                self.pixels_lost = true;
+            } else {
+                self.repaint_before(at);
+            }
+        }
 
         let size = self.window.inner_size();
         let (width, height) = (size.width.max(1), size.height.max(1));
@@ -576,7 +626,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             full_output.textures_delta.clear();
             self.egui_app.on_exit(&self.egui_context);
             self.window.set_visible(false); //I wish eframe did this.
-            elwt.exit();
+            exit_now(elwt);
             return Ok(());
         }
 
@@ -591,8 +641,12 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
             self.renderer
                 .prepare([width, height], &self.egui_context, &mut full_output);
 
-        if !screenshots.is_empty() {
-            // Even without any change there must be a buffer to read, with all its pixels.
+        let show_all = self.pixels_lost && !self.is_hidden();
+        if show_all {
+            self.surface.invalidate();
+        }
+        if show_all || !screenshots.is_empty() {
+            // Even without any change there must be a buffer to show or to read, with all its pixels.
             damage = vec![DirtyRect {
                 min_x: 0,
                 min_y: 0,
@@ -605,7 +659,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         }
 
         if !damage.is_empty() {
-            self.draw(damage, [width, height], screenshots)?;
+            self.draw(damage, [width, height], screenshots, show_all)?;
         }
 
         self.last_frame_end = Instant::now();
@@ -619,6 +673,7 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         damage: Vec<DirtyRect>,
         [width, height]: [u32; 2],
         screenshots: Vec<ScreenshotCallback>,
+        show_all: bool,
     ) -> Result<(), AppError> {
         let damage: pixel_surface::Region = damage
             .into_iter()
@@ -667,6 +722,9 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         frame
             .present(damage)
             .map_err(AppError::surface("pixel_surface::Frame::present"))?;
+        if show_all {
+            self.pixels_lost = false;
+        }
         #[cfg(feature = "raster_stats")]
         {
             self.renderer.stats().winit_present.mark(present_start);
@@ -740,12 +798,16 @@ impl<EguiApp: App, EguiAppFactory: FnMut(Context) -> EguiApp>
         if visible == self.visible {
             return;
         }
+        if !visible && !can_hide(&self.window) {
+            // It would stay on screen without being updated.
+            return;
+        }
         self.visible = visible;
         if visible {
             self.window.set_visible(true);
             self.window.set_fullscreen(self.hidden_fullscreen.take());
-            // The window may have lost its pixels.
-            self.renderer.clear_cache();
+            self.pixels_lost = true;
+            self.show_all_at = X11_OR_WAYLAND.then(|| Instant::now() + SHOWN_DELAY);
         } else {
             // Needed because otherwise fullscreen mode never works again.
             self.hidden_fullscreen = self.window.fullscreen();
@@ -865,6 +927,18 @@ impl Default for Config {
 /// How long to wait after a frame without any buffer to draw it in.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 
+/// How long after a window is shown to draw all its pixels again.
+///
+/// X11 loses those drawn before it is really on screen, and some window managers, like that of Cinnamon, don't tell when
+/// it is.
+const SHOWN_DELAY: Duration = Duration::from_millis(200);
+
+/// Whether the platform is one of X11 or Wayland.
+const X11_OR_WAYLAND: bool = cfg!(all(
+    unix,
+    not(any(target_vendor = "apple", target_os = "android"))
+));
+
 /// The least time between two frames of a hidden window.
 const HIDDEN_FRAME_DELAY: Duration = Duration::from_millis(100);
 
@@ -875,6 +949,20 @@ const NATIVE_FORMAT: (ColorFieldOrder, pixel_surface::Format) =
 #[cfg(target_os = "android")]
 const NATIVE_FORMAT: (ColorFieldOrder, pixel_surface::Format) =
     (ColorFieldOrder::Rgba, pixel_surface::Format::Rgba8);
+
+/// Whether winit can hide the window: its `set_visible` does nothing on Wayland and Android.
+fn can_hide(window: &Window) -> bool {
+    !matches!(
+        window.window_handle().map(|handle| handle.as_raw()),
+        Ok(RawWindowHandle::Wayland(_) | RawWindowHandle::AndroidNdk(_))
+    )
+}
+
+/// Exits, even from `about_to_wait`: Windows would first wait for the next event there, that may never come.
+fn exit_now(elwt: &ActiveEventLoop) {
+    elwt.set_control_flow(ControlFlow::Poll);
+    elwt.exit();
+}
 
 /// Copies the pixels of a window buffer, in the native format and `stride` pixels from a row to the next.
 fn screenshot(
