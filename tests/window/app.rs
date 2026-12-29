@@ -98,7 +98,7 @@ pub fn run(args: &[String]) {
         .with_window_level(WindowLevel::AlwaysOnTop)
         .with_visible(!option("hidden"))
         .with_transparent(option("transparent"));
-    egui_cpu::run_app(Config::new().viewport_builder(builder), |_| App {
+    egui_cpu::run_app(Config::new().with_viewport_builder(builder), |_| App {
         look: look.clone(),
         plain,
         started: false,

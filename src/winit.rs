@@ -898,7 +898,7 @@ impl Config {
     }
 
     /// The window to create: its title, size, icon, etc.
-    pub fn viewport_builder(mut self, viewport_builder: ViewportBuilder) -> Self {
+    pub fn with_viewport_builder(mut self, viewport_builder: ViewportBuilder) -> Self {
         self.viewport_builder = viewport_builder;
         self
     }
@@ -906,7 +906,7 @@ impl Config {
     /// Define the caching mode of the renderer
     ///
     /// Default is [`Caching::Tiles`]!
-    pub const fn caching(mut self, caching: Caching) -> Self {
+    pub const fn with_caching(mut self, caching: Caching) -> Self {
         self.caching = caching;
         self
     }

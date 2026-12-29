@@ -391,7 +391,7 @@ impl egui_cpu::App for EguiApp {
 }
 
 fn main() {
-    let settings = Config::new().viewport_builder(
+    let settings = Config::new().with_viewport_builder(
         egui::ViewportBuilder::default()
             .with_inner_size([500.0, 300.0])
             .with_title("Viewport Command Tester")
