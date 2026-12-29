@@ -51,6 +51,13 @@ winit = { version = "0.30" }
 dify = "0.7"
 argh = "0.1.14"
 
+# To capture the screen in tests/window
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = "0.13"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
 
 # Enable optimization in debug mode
 [profile.dev]
@@ -89,6 +96,7 @@ research = ["std"]
 # cargo test --features rayon
 # cargo test --features raster_stats
 # cargo test --features rayon,raster_stats
+# scripts/window-tests.sh
 
 
 [[example]]
@@ -113,6 +121,12 @@ required-features = ["std"]
 
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"
+
+[[test]]
+name = "window"
+path = "tests/window/main.rs"
+harness = false
+required-features = ["std", "winit"]
 
 [[bench]]
 name = "research"

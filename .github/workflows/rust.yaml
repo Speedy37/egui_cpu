@@ -46,11 +46,12 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: Install Mesa Vulkan drivers (Linux)
+      - name: Install Mesa Vulkan drivers and display servers (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers \
+            xvfb weston libx11-6 libx11-xcb1 libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0
       - name: Force wgpu backend (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -67,6 +68,17 @@ jobs:
       - run: cargo test --features test_render
       - run: cargo test --features rayon,test_render
       - run: cargo test --features rayon,raster_stats
+
+      - name: Test real windows (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: scripts/window-tests.sh
+      - name: Test real windows (Windows and macOS)
+        if: runner.os != 'Linux'
+        timeout-minutes: 10
+        run: cargo test --test window
+        env:
+          EGUI_CPU_WINDOW_TEST: native
 
       - name: Upload test-results artifacts
         uses: actions/upload-artifact@v4
