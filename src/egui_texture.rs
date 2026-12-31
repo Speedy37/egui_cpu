@@ -92,8 +92,8 @@ impl EguiTexture {
     }
 
     #[inline(always)]
-    fn texel(&self, x: i32, y: i32) -> [u8; 4] {
-        self.image.pixels()[x as usize + y as usize * self.width].to_array()
+    fn texel(&self, x: usize, y: usize) -> [u8; 4] {
+        self.image.pixels()[x + y * self.width].to_array()
     }
 
     /// A pixel in the order of the output
@@ -112,7 +112,7 @@ impl EguiTexture {
         let ss_y = ((uv.y * self.fsize.y) as i32)
             .max(0)
             .min(self.height_extent);
-        self.output(self.texel(ss_x, ss_y))
+        self.output(self.texel(ss_x as usize, ss_y as usize))
     }
 
     /// In the order of the output
@@ -121,60 +121,57 @@ impl EguiTexture {
         self.output(self.sample_bilinear_texel(simd, uv))
     }
 
-    /// In the order of [`Self::texels`], to swizzle many at once
+    pub fn is_nearest(&self) -> bool {
+        self.options.magnification == TextureFilter::Nearest
+    }
+
+    /// The two columns of texels to mix at `u`, and the weight of the second one
     #[inline(always)]
-    pub fn sample_bilinear_texel(&self, simd: impl Simd, uv: Vec2) -> [u8; 4] {
+    pub fn texels_x(&self, u: f32) -> (usize, usize, f32) {
+        self.texels_1d(u, self.fsize.x, self.width_extent)
+    }
+
+    /// The two rows of texels to mix at `v`, and the weight of the second one
+    #[inline(always)]
+    pub fn texels_y(&self, v: f32) -> (usize, usize, f32) {
+        self.texels_1d(v, self.fsize.y, self.height_extent)
+    }
+
+    #[inline(always)]
+    fn texels_1d(&self, uv: f32, size: f32, extent: i32) -> (usize, usize, f32) {
+        let uv = match self.options.wrap_mode {
+            egui::TextureWrapMode::ClampToEdge => uv,
+            egui::TextureWrapMode::Repeat => uv.fract(),
+            egui::TextureWrapMode::MirroredRepeat => ((uv * 0.5 + 0.5).fract() - 0.5) * 2.0,
+        };
+        let clamp = |i: i32| i.max(0).min(extent) as usize;
+        if self.is_nearest() {
+            // The texel containing uv, as a GPU samples it: not the bilinear sample origin, half a texel before
+            let i = clamp((uv * size).floor() as i32);
+            return (i, i, 0.0);
+        }
+        let s = uv * size - 0.5;
+        let i = s.floor() as i32;
+        (clamp(i), clamp(i.saturating_add(1)), s - i as f32)
+    }
+
+    /// In the order of [`Self::texels`]
+    #[inline(always)]
+    fn sample_bilinear_texel(&self, simd: impl Simd, uv: Vec2) -> [u8; 4] {
         if uv == Vec2::ZERO {
             return self.uv_zero_val;
         }
 
-        let w = self.fsize.x;
-        let h = self.fsize.y;
-
-        #[inline(always)]
-        fn mirror(v: f32) -> f32 {
-            ((v * 0.5 + 0.5).fract() - 0.5) * 2.0
-        }
-
-        let uv = match self.options.wrap_mode {
-            egui::TextureWrapMode::ClampToEdge => uv,
-            egui::TextureWrapMode::Repeat => vec2(uv.x.fract(), uv.y.fract()),
-            egui::TextureWrapMode::MirroredRepeat => vec2(mirror(uv.x), mirror(uv.y)),
-        };
-
-        if self.options.magnification == TextureFilter::Nearest {
-            // The texel containing uv, as a GPU samples it: not the bilinear sample origin, half a texel before
-            let x = ((uv.x * w).floor() as i32).max(0).min(self.width_extent);
-            let y = ((uv.y * h).floor() as i32).max(0).min(self.height_extent);
-            return self.texel(x, y);
-        }
-
-        let sx = uv.x * w - 0.5;
-        let sy = uv.y * h - 0.5;
-
-        let x0 = sx.floor() as i32;
-        let y0 = sy.floor() as i32;
-        let x1 = x0 + 1;
-        let y1 = y0 + 1;
-
-        let fx = sx - x0 as f32;
-        let fy = sy - y0 as f32;
-
-        let x0c = x0.max(0).min(self.width_extent);
-        let y0c = y0.max(0).min(self.height_extent);
-        let x1c = x1.max(0).min(self.width_extent);
-        let y1c = y1.max(0).min(self.height_extent);
-
-        let c00 = self.texel(x0c, y0c);
-
+        let (x0, x1, fx) = self.texels_x(uv.x);
+        let (y0, y1, fy) = self.texels_y(uv.y);
+        let c00 = self.texel(x0, y0);
         if fx == 0.0 && fy == 0.0 {
             // if these are 0 the px at 0,0 will have full influence. Equivalent to nearest sampling.
             return c00;
         }
-
-        let c10 = self.texel(x1c, y0c);
-        let c01 = self.texel(x0c, y1c);
-        let c11 = self.texel(x1c, y1c);
+        let c10 = self.texel(x1, y0);
+        let c01 = self.texel(x0, y1);
+        let c11 = self.texel(x1, y1);
 
         let v00 = u8x4_to_vec4_255(&c00);
         let v10 = u8x4_to_vec4_255(&c10);

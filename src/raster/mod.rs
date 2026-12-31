@@ -16,6 +16,7 @@ macro_rules! specialize {
 
 pub(crate) mod bary;
 pub(crate) mod fan;
+pub(crate) mod image;
 pub(crate) mod rect;
 pub(crate) mod rounded_box;
 pub(crate) mod span;
